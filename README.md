@@ -57,8 +57,10 @@ cd ~/.jarvis/plugins/hackernews && uv tool install -e . --force
 
 - 分类标签切换（热门 / 最新 / 最佳 / Ask / Show / 招聘），支持「加载更多」分页；
 - 关键词搜索（Algolia）；
-- 点击条目查看详情与评论树，并抓取原文 Markdown 渲染到宿主工作区预览 pane
-  （`window.__jarvisOpenMarkdownPane`）；
+- 点击条目后，原文正文 + HN 评论 + 操作按钮全部在工作区 pane（`plugin-pane:article`）内展示
+  （`window.__jarvisOpenPane`，已存在则复用激活，否则分割出新 pane，不覆盖当前内容）；
+- pane 工具条：打开原文 / HN 讨论、重新抓取、复制文字、复制链接、导出图片、导出 PDF、
+  **AI 分析**（把条目信息 + 正文与评论裁剪后交给 Agent，默认打开极速模式）；
 - **AI 总结**：一键「今日 / 本周 / 本月」，抓取时间窗口内的高分文章并自动创建 Agent 提炼关键信息。
 
 前端通过 gateway 的 `/api/plugins/{node}/function-call` 调用 `plugin/api.py` 中

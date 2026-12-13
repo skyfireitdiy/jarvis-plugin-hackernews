@@ -2,7 +2,8 @@
 // 约定：纯浏览器 ES module，用 window.Vue 渲染，导出 default 组件，不 import 'vue'。
 //
 // 职责：在工作区 pane 内展示「HN 条目」的完整内容——工具条（打开原文 / HN 讨论 /
-// 重新抓取 / 复制 / 关闭）、原文正文（Markdown 渲染）、HN 评论树。
+// 重新抓取 / 复制文字 / 复制链接 / 导出图片 / 导出 PDF / AI 分析 / 关闭）、
+// 原文正文（Markdown 渲染）、HN 评论树。
 // 全部内容都在 pane 内，不使用任何浮动弹窗/遮罩层。
 //
 // 宿主 pane 组件不接收任何 props（App.vue 的 <component :is> 无参数），
@@ -116,11 +117,26 @@ function emptyState() {
     commentsError: "",
     // HN 上的评论总数（详情接口 item.comments），用于 tab 上显示「已加载/总数」
     commentsCount: 0,
+    // 条目元信息（分数 / 作者 / 发布时间 / HN 条目 id）：AI 分析提示词与导出使用
+    score: null,
+    by: "",
+    time: "",
+    itemId: null,
     // 期望显示的 tab（'article' / 'comments'）：由 showArticle 写入，
     // pane 组件订阅事件后同步自身 tab，保证「点条目 → 直接看到正文或评论」。
     tab: "article",
     updatedAt: 0,
   };
+}
+// 从载荷里提取条目元信息（分数 / 作者 / 时间 / id），未提供的字段保留原值。
+function metaPatch(payload) {
+  const p = payload || {};
+  const patch = {};
+  if (p.score != null) patch.score = Number(p.score) || 0;
+  if (p.by != null) patch.by = String(p.by || "");
+  if (p.time != null) patch.time = String(p.time || "");
+  if (p.itemId != null) patch.itemId = p.itemId;
+  return patch;
 }
 // 判断本次写入是否属于「新条目」：url / hnUrl 与当前状态不同即为新条目。
 // 用于让新条目一律从正文 tab 开始，避免继承上一个条目停在评论 tab 的状态。
@@ -246,6 +262,233 @@ function showToast(message, type) {
   }
 }
 
+// ===== AI 分析：提示词构建 =====
+// 正文裁剪上限：太长会挤占上下文，超出部分截断并注明。
+const AI_ARTICLE_MAX_CHARS = 12000;
+// 评论裁剪上限：按条数与总字数双重限制，优先保留顶层高赞评论（HN 评论树按层级展开）。
+const AI_COMMENTS_MAX_ITEMS = 60;
+const AI_COMMENTS_MAX_CHARS = 12000;
+
+function truncateText(text, maxChars) {
+  const str = String(text || "");
+  if (!maxChars || str.length <= maxChars) return { text: str, truncated: false };
+  return { text: str.slice(0, maxChars), truncated: true };
+}
+
+// 把评论列表拼成带缩进的纯文本（与「复制评论」格式一致），并做条数/字数裁剪。
+function formatCommentsForPrompt(list) {
+  const items = Array.isArray(list) ? list : [];
+  const lines = [];
+  let used = 0;
+  let count = 0;
+  for (const c of items) {
+    if (count >= AI_COMMENTS_MAX_ITEMS) break;
+    const indent = "  ".repeat(Math.max(0, Number(c.depth) || 0));
+    const head = [c.by || "匿名", c.time || ""].filter(Boolean).join(" · ");
+    const body = String(c.text || "").trim();
+    if (!body) continue;
+    const block = `${indent}- ${head}：${body.split("\n").join("\n" + indent + "  ")}`;
+    if (used + block.length > AI_COMMENTS_MAX_CHARS) break;
+    lines.push(block);
+    used += block.length;
+    count += 1;
+  }
+  return {
+    text: lines.join("\n"),
+    used: count,
+    total: items.length,
+    truncated: count < items.length,
+  };
+}
+
+// 构建「AI 分析」提示词：条目基本信息 + 正文（裁剪）+ 评论（裁剪）。
+function buildAnalysisPrompt(state) {
+  const st = state || {};
+  const title = String(st.title || "(无标题)");
+  const lines = [];
+  lines.push(`请分析这篇 Hacker News 条目：「${title}」`);
+  lines.push("");
+  lines.push("## 条目信息");
+  lines.push(`- 标题：${title}`);
+  if (st.url) lines.push(`- 原文链接：${st.url}`);
+  if (st.hnUrl) lines.push(`- HN 讨论：${st.hnUrl}`);
+  if (st.score != null || st.commentsCount != null) {
+    lines.push(`- 热度：${st.score != null ? st.score : "-"} 分 / ${st.commentsCount != null ? st.commentsCount : "-"} 评论`);
+  }
+  if (st.by || st.time) lines.push(`- 作者/时间：${st.by || "-"} / ${st.time || "-"}`);
+
+  const article = truncateText(st.content, AI_ARTICLE_MAX_CHARS);
+  lines.push("");
+  lines.push("## 原文正文" + (article.truncated ? `（已截断，仅保留前 ${AI_ARTICLE_MAX_CHARS} 字）` : ""));
+  lines.push(article.text.trim() || "（无正文：纯文本帖或原文不可抓取）");
+
+  const cm = formatCommentsForPrompt(st.comments);
+  lines.push("");
+  lines.push(
+    "## HN 评论" +
+      (cm.total
+        ? `（共 ${cm.total} 条，以下为前 ${cm.used} 条${cm.truncated ? "，已截断" : ""}）`
+        : "（暂无评论）"),
+  );
+  lines.push(cm.text || "（暂无评论）");
+
+  lines.push("");
+  lines.push("## 要求");
+  lines.push("1. 先用 2-3 句话给出核心结论（这篇讲什么、结论是什么）。");
+  lines.push("2. 提炼 3-6 条关键要点，每条一句话，突出事实与数据。");
+  lines.push("3. 总结评论区的主要观点与分歧（正反双方各列要点），并指出高价值补充信息。");
+  lines.push("4. 说明对开发者/技术选型的启示（如有），以及值得进一步查证的点。");
+  lines.push("5. 只基于以上原文与评论，不要编造；信息不足时明确说明。");
+  return lines.join("\n");
+}
+
+// ===== 导出：图片 / PDF =====
+// 导出用的 DOM 快照：把正文 HTML 与评论列表拼成自包含容器（不依赖当前 tab 是否可见），
+// 容器挂到 body 下并移出视口（保持可渲染尺寸，html-to-image 才能取到内容）。
+function buildExportElement(state) {
+  const st = state || {};
+  const wrap = document.createElement("div");
+  wrap.className = "hn-export-root";
+  wrap.style.position = "fixed";
+  wrap.style.left = "-100000px";
+  wrap.style.top = "0";
+  wrap.style.width = "760px";
+  wrap.style.padding = "16px 20px";
+  wrap.style.background = "#ffffff";
+  wrap.style.color = "#1f2328";
+  wrap.style.fontFamily =
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif";
+  wrap.style.fontSize = "13px";
+  wrap.style.lineHeight = "1.7";
+  wrap.style.zIndex = "-1";
+
+  const titleEl = document.createElement("div");
+  titleEl.textContent = String(st.title || "HN 条目");
+  titleEl.style.fontSize = "18px";
+  titleEl.style.fontWeight = "700";
+  titleEl.style.marginBottom = "6px";
+  titleEl.style.color = "#111827";
+  wrap.appendChild(titleEl);
+
+  const metaEl = document.createElement("div");
+  const metaParts = [];
+  if (st.url) metaParts.push(st.url);
+  if (st.hnUrl) metaParts.push(st.hnUrl);
+  metaEl.textContent = metaParts.join("  |  ");
+  metaEl.style.fontSize = "11px";
+  metaEl.style.color = "#6b7280";
+  metaEl.style.marginBottom = "12px";
+  metaEl.style.wordBreak = "break-all";
+  wrap.appendChild(metaEl);
+
+  const content = String(st.content || "").trim();
+  if (content) {
+    const body = document.createElement("div");
+    body.className = "md-preview-content message-body markdown-content";
+    body.style.color = "#1f2328";
+    body.style.background = "transparent";
+    const render =
+      typeof window !== "undefined" && window.__jarvisRenderMarkdown;
+    if (typeof render === "function") {
+      try {
+        body.innerHTML = render(content) || "";
+      } catch (e) {
+        body.textContent = content;
+      }
+    } else {
+      body.textContent = content;
+    }
+    wrap.appendChild(body);
+  } else {
+    const hint = document.createElement("div");
+    hint.textContent = "（无正文：纯文本帖或原文不可抓取）";
+    hint.style.color = "#6b7280";
+    wrap.appendChild(hint);
+  }
+
+  const list = Array.isArray(st.comments) ? st.comments : [];
+  if (list.length) {
+    const head = document.createElement("div");
+    head.textContent = `HN 评论（${list.length} 条）`;
+    head.style.fontSize = "15px";
+    head.style.fontWeight = "700";
+    head.style.margin = "20px 0 8px";
+    head.style.color = "#111827";
+    wrap.appendChild(head);
+    for (const c of list) {
+      const item = document.createElement("div");
+      item.style.marginLeft = `${Math.max(0, Number(c.depth) || 0) * 14}px`;
+      item.style.padding = "6px 8px";
+      item.style.marginBottom = "6px";
+      item.style.background = "#f6f8fa";
+      item.style.borderLeft = "2px solid #d0d7de";
+      item.style.borderRadius = "4px";
+      const meta = document.createElement("div");
+      meta.textContent = [c.by || "匿名", c.time || ""].filter(Boolean).join(" · ");
+      meta.style.fontSize = "11px";
+      meta.style.color = "#57606a";
+      const text = document.createElement("div");
+      text.textContent = String(c.text || "");
+      text.style.fontSize = "12px";
+      text.style.whiteSpace = "pre-wrap";
+      text.style.wordBreak = "break-word";
+      item.appendChild(meta);
+      item.appendChild(text);
+      wrap.appendChild(item);
+    }
+  }
+  document.body.appendChild(wrap);
+  return wrap;
+}
+
+// 导出为图片：复用宿主 __jarvisExportElementAsImage（合成带信息条的 PNG，优先复制剪贴板）。
+async function exportPaneImage(state) {
+  const fn =
+    typeof window !== "undefined" && window.__jarvisExportElementAsImage;
+  if (typeof fn !== "function") {
+    return { ok: false, error: "宿主未提供导出图片能力，请更新 Jarvis 前端" };
+  }
+  const st = state || {};
+  let el = null;
+  try {
+    el = buildExportElement(st);
+    const result = await fn(el, {
+      title: String(st.title || "HN 条目"),
+      subtitle: String(st.hnUrl || st.url || ""),
+      time: new Date().toLocaleString(),
+      filename: `hackernews-${Date.now()}`,
+    });
+    return result || { ok: false, error: "导出失败" };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+}
+
+// 导出为 PDF：复用宿主 __jarvisExportHtmlAsPdf（浏览器打印 → 另存为 PDF）。
+async function exportPanePdf(state) {
+  const fn = typeof window !== "undefined" && window.__jarvisExportHtmlAsPdf;
+  if (typeof fn !== "function") {
+    return { ok: false, error: "宿主未提供导出 PDF 能力，请更新 Jarvis 前端" };
+  }
+  const st = state || {};
+  let el = null;
+  try {
+    el = buildExportElement(st);
+    const html = el.innerHTML;
+    const result = await fn({
+      html,
+      title: String(st.title || "HN 条目"),
+    });
+    return result || { ok: false, error: "导出失败" };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+}
+
 // ===== 对外钩子 =====
 function installGlobalHooks() {
   if (typeof window === "undefined") return;
@@ -277,6 +520,7 @@ function installGlobalHooks() {
         payload.commentsCount != null
           ? Number(payload.commentsCount) || 0
           : readState().commentsCount,
+      ...metaPatch(payload),
       // 未显式指定 tab 时保留当前 tab（用户可能已切到评论）；
       // 但新条目（url/hnUrl 变化）一律回到正文 tab——否则上一个条目停在评论 tab 时，
       // 新条目正文到达后仍会显示评论 tab。
@@ -307,6 +551,11 @@ function installGlobalHooks() {
       commentsLoading: true,
       commentsError: "",
       commentsCount: 0,
+      // 新条目：元信息以本次载荷为准，未提供则清空（避免沿用上一条目的分数/作者）
+      score: payload.score != null ? Number(payload.score) || 0 : null,
+      by: String(payload.by || ""),
+      time: String(payload.time || ""),
+      itemId: payload.itemId != null ? payload.itemId : null,
       // 新条目从正文 tab 开始（正文抓取失败时，评论到达后会自动落到评论 tab）
       tab: "article",
       updatedAt: Date.now(),
@@ -336,6 +585,7 @@ function installGlobalHooks() {
         payload.commentsError != null
           ? String(payload.commentsError || "")
           : readState().commentsError,
+      ...metaPatch(payload),
       // 正文失败但评论已到达时可直接落到评论 tab；未指定则保留当前 tab
       tab:
         payload.tab === "comments" || payload.tab === "article"
@@ -433,6 +683,8 @@ const paneComponent = {
       tab: readState().tab === "comments" ? "comments" : "article",
       // 评论分页：一次显示的评论条数（「显示更多评论」每次 +COMMENT_PAGE）
       commentLimit: COMMENT_PAGE,
+      // AI 分析：正在打开创建 Agent 弹窗（防重复点击）
+      aiBusy: false,
     };
   },
   computed: {
@@ -631,6 +883,87 @@ const paneComponent = {
         /* ignore */
       }
     },
+    // 复制链接：优先复制原文链接；纯文本帖（无外链）复制 HN 讨论链接
+    async copyLink() {
+      const st = this.state || {};
+      const url = String(st.url || "");
+      const hnUrl = String(st.hnUrl || "");
+      const target = url && url !== hnUrl ? url : hnUrl || url;
+      if (!target) {
+        showToast("没有可复制的链接", "error");
+        return;
+      }
+      if (!(await this.writeClipboard(target))) return;
+      showToast("已复制链接", "success");
+    },
+    // 导出为图片（正文 + 评论合成 PNG，优先复制到剪贴板）
+    async exportImage() {
+      if (!this.hasContent && !this.comments.length) {
+        showToast("没有可导出的内容", "error");
+        return;
+      }
+      showToast("正在生成图片…", "success");
+      const r = await exportPaneImage(this.state);
+      if (!r || !r.ok) {
+        showToast((r && r.error) || "导出失败", "error");
+        return;
+      }
+      const tip =
+        r.mode === "clipboard"
+          ? "图片已复制到剪贴板"
+          : r.mode === "clipboard+download"
+            ? "图片已复制并下载"
+            : "已下载图片";
+      showToast(tip, "success");
+    },
+    // 导出为 PDF（浏览器打印 → 另存为 PDF）
+    async exportPdf() {
+      if (!this.hasContent && !this.comments.length) {
+        showToast("没有可导出的内容", "error");
+        return;
+      }
+      const r = await exportPanePdf(this.state);
+      if (!r || !r.ok) {
+        showToast((r && r.error) || "导出 PDF 失败", "error");
+        return;
+      }
+      showToast("已打开打印对话框，选择「另存为 PDF」即可导出", "success");
+    },
+    // AI 分析：把条目信息 + 正文（裁剪）+ 评论（裁剪）交给 Agent，
+    // 复用宿主创建 Agent 弹窗（默认勾选极速模式），用户确认后创建。
+    async aiAnalyze() {
+      if (this.aiBusy) return;
+      const st = this.state || {};
+      if (!st.title && !st.url && !st.hnUrl) {
+        showToast("请先打开一个 HN 条目", "error");
+        return;
+      }
+      const openModal =
+        typeof window !== "undefined" && window.__jarvisOpenCreateAgentModal;
+      if (typeof openModal !== "function") {
+        showToast("宿主未提供创建 Agent 通道，请更新 Jarvis 前端", "error");
+        return;
+      }
+      this.aiBusy = true;
+      try {
+        const prompt = buildAnalysisPrompt(st);
+        const shortTitle = String(st.title || "HN 条目").slice(0, 24);
+        const r = await openModal({
+          agentType: "agent",
+          workingDir: "~",
+          task: prompt,
+          name: `HN 分析-${shortTitle}`.slice(0, 60),
+          nodeId: st.nodeId || "master",
+          // 默认打开极速模式（用户仍可在弹窗内取消勾选）
+          quickMode: true,
+        });
+        if (r && r.confirmed) showToast("已创建 Agent 分析该条目", "success");
+      } catch (e) {
+        showToast("AI 分析失败: " + String((e && e.message) || e), "error");
+      } finally {
+        this.aiBusy = false;
+      }
+    },
     closePane() {
       const r = window.__hackernewsCloseArticlePane();
       if (r && r.success === false) showToast(r.error || "关闭失败", "error");
@@ -655,6 +988,33 @@ const paneComponent = {
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" title="复制链接" :disabled="!state.url && !state.hnUrl" @click="copyLink">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" title="导出图片" :disabled="!hasContent && !comments.length" @click="exportImage">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <path d="M21 15l-5-5L5 21"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" title="导出 PDF" :disabled="!hasContent && !comments.length" @click="exportPdf">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <path d="M14 2v6h6"></path>
+            <path d="M9 15h6"></path>
+            <path d="M9 18h4"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" title="AI 分析（极速模式）" :disabled="aiBusy || (!state.title && !state.url && !state.hnUrl)" @click="aiAnalyze">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"></path>
+            <path d="M18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9z"></path>
           </svg>
         </button>
         <button class="icon-btn" title="在浏览器打开原文" :disabled="!state.url || state.url === state.hnUrl" @click="openSource">

@@ -397,11 +397,16 @@ export default {
       }
       if (hasPaneApi) {
         try {
+          // 带上条目元信息（分数/作者/时间/id）：pane 内「AI 分析」提示词与导出需要
           paneApi.__hackernewsSetArticleLoading({
             title,
             url: articleUrl,
             hnUrl,
             nodeId: this.nodeId,
+            score: it.score,
+            by: it.by,
+            time: it.time,
+            itemId: it.id,
           });
         } catch (e) {
           console.warn("[hackernews] 写入 loading 状态失败:", e);
@@ -418,7 +423,15 @@ export default {
       // 由 detailTask 的 ui_item 结果补写，这里不抓网页。
       const articleTask = articleUrl
         ? detailDonePromise.then(() =>
-            this.fetchArticleMarkdown(articleUrl, { title, hnUrl }),
+            this.fetchArticleMarkdown(articleUrl, {
+              title,
+              hnUrl,
+              nodeId: this.nodeId,
+              score: it.score,
+              by: it.by,
+              time: it.time,
+              itemId: it.id,
+            }),
           )
         : Promise.resolve();
       const detailTask = callFunction(
@@ -456,7 +469,7 @@ export default {
                 content: selfText,
                 url: hnUrl,
                 hnUrl,
-                nodeId: this.nodeId,
+                ...metaInfo,
                 // 正文与评论同时到达：默认仍看正文，评论在 tab 上可见
                 tab: "article",
               });
@@ -487,6 +500,14 @@ export default {
     async fetchArticleMarkdown(url, meta = {}) {
       const title = meta.title || url;
       const hnUrl = meta.hnUrl || "";
+      // 条目元信息：透传给 pane 状态，供「AI 分析」提示词与导出使用
+      const metaInfo = {
+        nodeId: meta.nodeId || this.nodeId,
+        score: meta.score,
+        by: meta.by,
+        time: meta.time,
+        itemId: meta.itemId,
+      };
       const paneApi = typeof window !== "undefined" ? window : null;
       const hasPaneApi =
         paneApi && typeof paneApi.__hackernewsShowArticle === "function";
@@ -508,7 +529,7 @@ export default {
             content: md,
             url,
             hnUrl,
-            nodeId: this.nodeId,
+            ...metaInfo,
           });
           return;
         }
@@ -525,7 +546,7 @@ export default {
             title,
             url,
             hnUrl,
-            nodeId: this.nodeId,
+            ...metaInfo,
             error: errText,
             tab: hasComments ? "comments" : "article",
           });

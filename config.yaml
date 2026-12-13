@@ -8,7 +8,7 @@ description: >-
   按关键词搜索文章，并可抓取文章原文正文并转为 Markdown。
   提供插件内 CLI 脚本（plugin/hn_cli.py，安装时注册为全局命令 hn）与前端侧边栏视图。
   用户说「Hacker News」「HN」「harkernews」「看看 HN 热门」「HN 搜索 xxx」等时使用。
-version: 0.9.4
+version: 0.10.0
 license: MIT
 rules_load_dirs:
   - "{{plugin_dir}}/rules"
@@ -61,3 +61,7 @@ capabilities:
       fetch 抓取原文并转为 Markdown（Playwright 优先，requests 降级）。用法：hn <子命令>。
   - name: "HN 原文 Markdown 预览"
     description: "点击条目时经插件私有功能 fetch_markdown 抓取原文并转为 Markdown，渲染到宿主工作区预览 pane"
+  - name: "HN 条目工具条"
+    description: >-
+      工作区 pane 内提供：打开原文 / HN 讨论、重新抓取、复制文字、复制链接、导出图片、
+      导出 PDF、AI 分析（把条目信息 + 正文与评论裁剪后交给 Agent，默认极速模式）
