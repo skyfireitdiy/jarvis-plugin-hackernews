@@ -190,14 +190,24 @@ def list_stories(
 
 
 def _flatten_comments(kids: list[int], max_comments: int, depth_limit: int, base_depth: int = 0) -> list[dict]:
-    """广度优先拉取评论，返回扁平列表（带 depth），最多 max_comments 条。"""
+    """广度优先拉取评论，返回扁平列表（带 depth），最多 max_comments 条。
+
+    注意：``max_comments`` 是「最多拉取多少条评论」，不是「最多访问多少个节点」。
+    已删除/已死评论不占用配额，因此这里单独统计访问节点数（上限为配额的 3 倍），
+    避免整页都是 deleted 时提前中止、返回空列表。
+    """
     out: list[dict] = []
     if not kids:
         return out
+    max_comments = max(1, int(max_comments or 30))
+    visit_budget = max_comments * 3
+    visited = 0
     frontier = [(kid, base_depth) for kid in kids]
-    while frontier and len(out) < max_comments:
-        batch = frontier[: max_comments - len(out)]
+    while frontier and len(out) < max_comments and visited < visit_budget:
+        room = min(max_comments - len(out), visit_budget - visited, len(frontier))
+        batch = frontier[:room]
         frontier = frontier[len(batch):]
+        visited += len(batch)
         with ThreadPoolExecutor(max_workers=min(10, len(batch))) as pool:
             items = list(pool.map(lambda pair: (pair[1], _http_get_json(f"{FIREBASE_BASE}/item/{pair[0]}.json")), batch))
         for depth, it in items:
@@ -232,6 +242,7 @@ def get_item(item_id: int, with_comments: bool = True, max_comments: int = 30, d
         return {"success": False, "error": f"文章 {item_id} 不存在"}
     story = _summarize_item(item)
     story["text"] = _strip_html(item.get("text", ""))
+    story["comment_list"] = []
     if with_comments and item.get("kids"):
         try:
             story["comment_list"] = _flatten_comments(
@@ -413,11 +424,134 @@ def ui_search(query: str, limit: int = 20, sort: str = "relevance") -> dict:
     return search_stories(query, limit=limit, sort=sort)
 
 
+def fetch_markdown(url: str, mode: str = "text", max_chars: int = 0) -> dict:
+    """抓取网页正文并转为 Markdown（前端「点击条目查看原文」用）。
+
+    与 ``hn fetch`` CLI 共用同一套转换逻辑，但**不实例化**内置
+    ``WebpageTool``：其 ``__init__`` 在 Playwright 缺失时会调用
+    ``user_confirm``，而本函数运行在 gateway 进程（无当前 Agent、无终端），
+    确认会阻塞。因此这里直接复用 ``read_webpage`` 模块的 HTML→Markdown 管线，
+    Playwright 可用时自行启动无头浏览器，不可用时降级 requests。
+
+    参数:
+        url: 目标链接
+        mode: text（移除链接 URL，只保留文字）/ complete（保留链接）
+        max_chars: 正文最大字符数，0 表示不截断
+
+    返回:
+        {"success": True, "data": {"url", "content", "length", "truncated", "engine"}}
+        或 {"success": False, "error": "..."}
+    """
+    if not url:
+        return {"success": False, "error": "url 不能为空"}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {"success": False, "error": "仅支持 http/https 链接"}
+    mode = (mode or "text").strip().lower()
+    if mode not in ("text", "complete"):
+        mode = "text"
+
+    content, engine, err = _fetch_html_to_markdown(url, mode)
+    if content is None:
+        return {"success": False, "error": err or "抓取失败"}
+    # 抓取成功但正文为空（纯 JS 站点、视频页、跳转页等）：视为失败，
+    # 让前端落到「抓取失败」分支（可提示查看 HN 评论），而不是展示空白页。
+    if not str(content).strip():
+        return {"success": False, "error": f"页面无可提取正文（{engine or 'unknown'}）"}
+    truncated = False
+    if max_chars and len(content) > int(max_chars):
+        content = content[: int(max_chars)]
+        truncated = True
+    return {
+        "success": True,
+        "data": {
+            "url": url,
+            "content": content,
+            "length": len(content),
+            "truncated": truncated,
+            "engine": engine,
+        },
+    }
+
+
+def _fetch_html_to_markdown(url: str, mode: str) -> tuple:
+    """抓取网页并转 Markdown，返回 (content|None, engine, error)。
+
+    优先 Playwright（支持 JS 渲染），失败降级 requests。不实例化 WebpageTool，
+    避免其 __init__ 在 gateway 进程里触发 user_confirm 阻塞。
+    """
+    # 1) Playwright 路径
+    try:
+        from jarvis.jarvis_tools import read_webpage as _rw
+
+        if _rw.sync_playwright is not None:
+            with _rw.sync_playwright() as p:  # type: ignore[misc]
+                browser = p.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page()
+                    page.set_default_timeout(30000)
+                    page.goto(url, wait_until="networkidle")
+                    html = page.content()
+                finally:
+                    browser.close()
+            if mode == "text":
+                html = _rw.WebpageTool._process_html_for_text_mode(html)
+            from markdownify import markdownify as _md
+
+            md = _md(html, strip=["script", "style"])
+            if str(md).strip():
+                return md, "playwright", ""
+            # 页面渲染后正文为空（纯 JS/视频/跳转页）：继续走 requests 降级再试一次
+            pw_err = "playwright 抓取到空正文"
+    except Exception as e:  # noqa: BLE001
+        pw_err = f"playwright 抓取失败: {e}"
+    else:
+        pw_err = "playwright 不可用"
+
+    # 2) 降级：requests + BeautifulSoup + markdownify
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+        from markdownify import markdownify as _md
+
+        resp = requests.get(
+            url,
+            timeout=30,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0 Safari/537.36"
+                )
+            },
+        )
+        resp.raise_for_status()
+        html = resp.text
+        if mode == "text":
+            soup = BeautifulSoup(html, "lxml")
+            for tag_name in ("style", "script", "noscript", "link", "meta", "head"):
+                for tag in soup.find_all(tag_name):
+                    tag.decompose()
+            for tag in soup.find_all(True):
+                for attr in ("style", "class", "id"):
+                    if tag.has_attr(attr):
+                        del tag[attr]
+                for attr in [a for a in tag.attrs if a.startswith("data-")]:
+                    del tag[attr]
+            for a_tag in soup.find_all("a"):
+                a_tag.unwrap()
+            html = str(soup)
+        return _md(html, strip=["script", "style"]), "requests", ""
+    except Exception as e:  # noqa: BLE001
+        return None, "", f"{pw_err}; requests 降级也失败: {e}"
+
+
 PUBLIC_FUNCTIONS = [
     "list_stories",
     "get_item",
     "search_stories",
     "fetch_article",
+    "fetch_markdown",
     "digest",
     "ui_list",
     "ui_item",

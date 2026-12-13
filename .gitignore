@@ -7,3 +7,6 @@ venv/
 .idea/
 .vscode/
 *.log
+
+# Jarvis 运行时数据（会话/记忆/任务列表等），不入库
+.jarvis/

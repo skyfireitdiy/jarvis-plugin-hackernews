@@ -80,6 +80,18 @@ function gatewayBase() {
     parsed && parsed.protocol === "https" ? "https" : getHttpProtocol();
   return `${protocol}://${host}:${port}`;
 }
+// 解码 HTML 实体（HN 评论正文里常见 &#x27; &gt; &quot; 等）
+function decodeEntities(text) {
+  const str = String(text || "");
+  if (!str.includes("&")) return str;
+  try {
+    const ta = document.createElement("textarea");
+    ta.innerHTML = str;
+    return ta.value;
+  } catch (e) {
+    return str;
+  }
+}
 // 通过 gateway 插件功能代理端点调用插件私有功能
 async function callFunction(functionName, args, nodeId) {
   const authedFetch =
@@ -226,10 +238,6 @@ export default {
       // 搜索
       searchQuery: "",
       searching: false,
-      // 详情
-      selected: null,
-      detailLoading: false,
-      comments: [],
       // 总结
       digestBusy: false,
       // 当前列表总结进行中
@@ -278,7 +286,6 @@ export default {
       return n.name ? `${n.name} (${n.node_id})` : n.node_id;
     },
     onNodeChange() {
-      this.selected = null;
       this.refresh();
     },
     switchTab(key) {
@@ -301,7 +308,6 @@ export default {
       this.items = [];
       this.total = 0;
       this.hasMore = false;
-      this.selected = null;
       await this.loadPage(true);
     },
     async loadMore() {
@@ -363,36 +369,204 @@ export default {
       this.searchQuery = "";
       this.refresh();
     },
+    // 点击条目：全部内容（原文正文 + HN 评论 + 操作按钮）渲染到工作区 pane
+    // （plugin-pane:article，见 pane_view.js），不使用任何浮动弹窗。
+    // 流程：先以 loading 态打开 pane（立即反馈）→ 并行抓正文 + 拉 HN 详情/评论
+    // → 各自到达后分别写入 pane（评论不阻塞正文）。
     async openItem(it) {
       if (!it) return;
-      this.selected = it;
-      this.detailLoading = true;
-      this.comments = [];
+      const title = it.title || it.url || it.hn_url || "";
+
+      const hnUrl = it.hn_url || `https://news.ycombinator.com/item?id=${it.id}`;
+      // 原文链接：HN 的 Ask/Show 等文本帖没有外链，url 会回落到 HN 讨论页
+      const articleUrl = it.url || it.hn_url || "";
+      const paneApi = typeof window !== "undefined" ? window : null;
+      const hasPaneApi =
+        paneApi && typeof paneApi.__hackernewsSetArticleLoading === "function";
+      // 先打开工作区 pane（plugin-pane:article），让用户立刻看到反馈。
+      // 必须用 __jarvisOpenPane：__jarvisOpenMarkdownPane 在未指定 pluginPaneView 时
+      // 会把 pane 换成宿主 preview（只有正文、没有工具条/评论 tab）。
+      // 注意：__hackernewsSetArticleLoading 内部也会打开 pane，这里提前打开是为了
+      // 在 pane_view.js 尚未注入（插件扩展加载慢/失败）时也能给出反馈。
       try {
+        if (paneApi && typeof paneApi.__jarvisOpenPane === "function") {
+          paneApi.__jarvisOpenPane("plugin-pane:article", { replaceActive: false });
+        }
+      } catch (e) {
+        console.warn("[hackernews] 打开原文 pane 失败:", e);
+      }
+      if (hasPaneApi) {
+        try {
+          paneApi.__hackernewsSetArticleLoading({
+            title,
+            url: articleUrl,
+            hnUrl,
+            nodeId: this.nodeId,
+          });
+        } catch (e) {
+          console.warn("[hackernews] 写入 loading 状态失败:", e);
+        }
+      }
+      // 并行：抓正文 + 拉 HN 详情（任一失败不影响另一个）。
+      // 注意：正文抓取要等评论先到达才决定失败时是否落到评论 tab，
+      // 因此这里把正文任务包一层，等评论任务结束（成功或失败）后再执行。
+      let detailDone = null;
+      const detailDonePromise = new Promise((resolve) => {
+        detailDone = resolve;
+      });
+      // 纯文本帖（Ask/Show 等无外链）：正文取 HN 条目自带的 text，
+      // 由 detailTask 的 ui_item 结果补写，这里不抓网页。
+      const articleTask = articleUrl
+        ? detailDonePromise.then(() =>
+            this.fetchArticleMarkdown(articleUrl, { title, hnUrl }),
+          )
+        : Promise.resolve();
+      const detailTask = callFunction(
+        "ui_item",
+        { item_id: it.id, with_comments: true, max_comments: 200, depth: 6 },
+        this.nodeId,
+      )
+        .then((res) => {
+          const d = res.data || {};
+          // 评论里可能带 HTML 实体（&#x27; &gt; 等），统一解码后再展示
+          const comments = (d.comment_list || []).map((c) => ({
+            ...c,
+            text: decodeEntities(c.text || ""),
+          }));
+          // 纯文本帖（Ask/Show 等无外链）：正文取 HN 条目自带的 text
+          const selfText = decodeEntities(d.text || "").trim();
+          const isSelfPost = !articleUrl && !!selfText;
+          if (hasPaneApi && typeof paneApi.__hackernewsSetComments === "function") {
+            paneApi.__hackernewsSetComments({
+              comments,
+              commentsLoading: false,
+              commentsError: d.comment_error
+                ? "部分评论加载失败: " + d.comment_error
+                : "",
+              commentsCount: Number(d.comments) || comments.length,
+              // 纯文本帖的正文就在详情里：评论与正文同时到达，显式指定正文 tab，
+              // 避免 __hackernewsSetComments 在「无正文 + 评论已到」时自动切到评论 tab。
+              tab: isSelfPost ? "article" : undefined,
+            });
+          }
+          if (isSelfPost) {
+            if (hasPaneApi && typeof paneApi.__hackernewsShowArticle === "function") {
+              paneApi.__hackernewsShowArticle({
+                title,
+                content: selfText,
+                url: hnUrl,
+                hnUrl,
+                nodeId: this.nodeId,
+                // 正文与评论同时到达：默认仍看正文，评论在 tab 上可见
+                tab: "article",
+              });
+            } else {
+              this.openHostMarkdownPane({ title, content: selfText });
+            }
+          }
+        })
+        .catch((e) => {
+          const msg = String((e && e.message) || e);
+          console.warn("[hackernews] 加载 HN 详情失败:", e);
+          if (hasPaneApi && typeof paneApi.__hackernewsSetComments === "function") {
+            paneApi.__hackernewsSetComments({
+              comments: [],
+              commentsLoading: false,
+              commentsError: "加载 HN 评论失败: " + msg,
+            });
+          }
+        })
+        .finally(() => {
+          if (detailDone) detailDone();
+        });
+      await Promise.all([articleTask, detailTask]);
+    },
+    // 抓取原文正文 Markdown 并写入工作区 pane（plugin-pane:article）。
+    // 宿主未加载 pane_view.js（无 __hackernewsShowArticle）时，退回 openHostMarkdownPane：
+    // 先尝试插件 pane（__jarvisOpenPane），最后才退回宿主预览 pane（只有正文）。
+    async fetchArticleMarkdown(url, meta = {}) {
+      const title = meta.title || url;
+      const hnUrl = meta.hnUrl || "";
+      const paneApi = typeof window !== "undefined" ? window : null;
+      const hasPaneApi =
+        paneApi && typeof paneApi.__hackernewsShowArticle === "function";
+      try {
+        // 经插件私有功能 fetch_markdown 抓取（gateway 侧执行，不经过 ToolRegistry）
         const res = await callFunction(
-          "ui_item",
-          { item_id: it.id, with_comments: true, max_comments: 40, depth: 3 },
+          "fetch_markdown",
+          { url, mode: "text" },
           this.nodeId,
         );
-        const d = res.data || {};
-        this.selected = { ...it, ...d };
-        this.comments = d.comment_list || [];
+        const data = (res && res.data) || {};
+        const md = data.content || "";
+        if (!md.trim()) {
+          throw new Error("未获取到正文内容");
+        }
+        if (hasPaneApi) {
+          paneApi.__hackernewsShowArticle({
+            title,
+            content: md,
+            url,
+            hnUrl,
+            nodeId: this.nodeId,
+          });
+          return;
+        }
+        this.openHostMarkdownPane({ title, content: md });
       } catch (e) {
-        this.error = "加载详情失败: " + String((e && e.message) || e);
-      } finally {
-        this.detailLoading = false;
+        const msg = String((e && e.message) || e);
+        const errText = "抓取原文失败: " + msg;
+        // 正文抓取失败（外链不可达 / 反爬等）时，若 HN 评论已到达则切到评论 tab，
+        // 让用户至少能看到讨论内容；评论也失败时再显示错误。
+        const cur = typeof window !== "undefined" && window.__hackernewsArticle;
+        const hasComments = !!(cur && Array.isArray(cur.comments) && cur.comments.length);
+        if (hasPaneApi && typeof paneApi.__hackernewsSetArticleError === "function") {
+          paneApi.__hackernewsSetArticleError({
+            title,
+            url,
+            hnUrl,
+            nodeId: this.nodeId,
+            error: errText,
+            tab: hasComments ? "comments" : "article",
+          });
+          return;
+        }
+        this.openHostMarkdownPane({ title, error: errText });
       }
     },
-    closeDetail() {
-      this.selected = null;
-      this.comments = [];
-    },
-    openUrl(url) {
-      if (!url) return;
+    // 兜底：插件 pane 组件未加载（pane_view.js 未注入 __hackernewsShowArticle）时使用。
+    // 优先仍走插件 pane（__jarvisOpenPane + pluginPaneView），保证工具条/评论 tab 都在；
+    // 只有宿主完全没有插件 pane 能力时才退回宿主 Markdown 预览 pane（只有正文）。
+    // 注意：宿主 __jarvisOpenMarkdownPane 在 content 为空且非 loading/error 时直接返回失败，
+    // 因此这里必须显式传 loading / error，否则会「什么都不发生」。
+    openHostMarkdownPane({ title, content, error }) {
+      const w = typeof window !== "undefined" ? window : null;
+      if (!w) return;
+      const text = String(content || "");
+      const err = error || null;
+      // ① 插件 pane 优先（view = plugin-pane:article）
+      if (typeof w.__jarvisOpenPane === "function") {
+        try {
+          const r = w.__jarvisOpenPane("plugin-pane:article", {
+            replaceActive: false,
+          });
+          if (r && r.success !== false) return;
+        } catch (e) {
+          console.warn("[hackernews] 打开插件 pane 失败:", e);
+        }
+      }
+      // ② 宿主预览 pane（仅正文）
+      if (typeof w.__jarvisOpenMarkdownPane !== "function") return;
       try {
-        window.open(url, "_blank", "noopener");
+        w.__jarvisOpenMarkdownPane({
+          title,
+          content: text,
+          nodeId: this.nodeId,
+          error: err,
+          loading: !text.trim() && !err,
+        });
       } catch (e) {
-        /* ignore */
+        console.warn("[hackernews] 打开宿主预览 pane 失败:", e);
       }
     },
     // 公共：把提示词交给宿主创建 Agent（优先弹窗让用户确认，其次直接创建）
@@ -625,33 +799,6 @@ export default {
       </button>
     </div>
 
-    <!-- 详情弹层 -->
-    <div v-if="selected" style="position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center;"
-      @click.self="closeDetail">
-      <div style="width:min(720px,92vw);max-height:86vh;overflow:auto;background:#1e1e1e;border:1px solid #444;border-radius:8px;padding:16px;">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
-          <strong style="font-size:15px;color:#fff;line-height:1.4;">{{ selected.title }}</strong>
-          <button @click="closeDetail" style="background:none;border:none;color:#aaa;font-size:18px;cursor:pointer;">×</button>
-        </div>
-        <div style="font-size:12px;color:#888;margin:6px 0 10px;">
-          {{ fmtScore(selected.score) }}分 · {{ selected.comments }}评论 · {{ selected.by }} · {{ selected.time }}
-        </div>
-        <div style="display:flex;gap:8px;margin-bottom:10px;">
-          <button @click="openUrl(selected.url)"
-            style="padding:4px 10px;background:#0b5fff;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:12px;">打开原文</button>
-          <button @click="openUrl(selected.hn_url)"
-            style="padding:4px 10px;background:#333;color:#ddd;border:none;border-radius:4px;cursor:pointer;font-size:12px;">HN 讨论</button>
-        </div>
-        <div v-if="selected.text" style="font-size:12px;color:#ccc;white-space:pre-wrap;background:#252526;padding:8px;border-radius:6px;margin-bottom:10px;">{{ selected.text }}</div>
-        <div style="font-size:12px;color:#888;margin-bottom:6px;">评论（{{ comments.length }}）</div>
-        <div v-if="detailLoading" style="color:#888;font-size:12px;">加载评论中…</div>
-        <div v-for="c in comments" :key="c.id"
-          :style="{marginLeft: (c.depth*16)+'px', padding:'6px 8px', marginBottom:'6px', background:'#252526', borderRadius:'6px', borderLeft:'2px solid #3a3a3a'}">
-          <div style="font-size:11px;color:#58a6ff;">{{ c.by }} · {{ c.time }}</div>
-          <div style="font-size:12px;color:#ccc;white-space:pre-wrap;margin-top:2px;">{{ c.text }}</div>
-        </div>
-      </div>
-    </div>
   </div>
   `,
 };

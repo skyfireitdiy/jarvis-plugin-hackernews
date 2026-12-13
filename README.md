@@ -8,33 +8,61 @@ Jarvis 外部插件：浏览 [Hacker News](https://news.ycombinator.com) 文章�
   - `{type}.json`：文章 id 列表（`topstories` / `newstories` / `beststories` / `askstories` / `showstories` / `jobstories` / `pollstories`）
   - `item/{id}.json`：单条 item（story / comment / poll / job…）
 - 搜索：`https://hn.algolia.com/api/v1/search`（`search_by_date` 按时间排序）
-- 原文抓取：标准库 `urllib` + 简易 HTML 转纯文本
+- 原文抓取：内置 `read_webpage` 的 Playwright 管线（支持 JS 渲染），不可用时降级 requests
 
-## 提供的能力
+## 设计：CLI + rule（不注册 Agent 工具）
 
-Agent 工具 `hackernews`（`tools/hackernews.py`，薄封装 `plugin/api.py`）：
+本插件**不提供 `tools/` 下的 Agent 工具**——工具会注册进每个 Agent 的工具列表，
+污染所有 Agent。改为：
 
-| action | 说明 | 主要参数 |
-| --- | --- | --- |
-| `list` | 列出分类文章 | `type`=top/new/best/ask/show/job/poll，`limit`（≤100），`offset` |
-| `item` | 文章详情 + 评论树 | `id`，`with_comments`，`max_comments`（≤200），`depth`（≤6） |
-| `search` | 关键词搜索 | `query`，`limit`，`sort`=relevance/date |
-| `fetch` | 抓取原文正文 | `url`，`max_chars` |
+- **CLI**：`plugin/hn_cli.py`，安装时经 `hooks.post-install: uv tool install -e .`
+  注册为全局命令 `hn`。Agent 通过 `execute_script` 调用。
+- **rule**：`rules/hackernews.md` 指导 Agent 何时用 `hn`、怎么用。
+- **前端**：经 `plugin/api.py` 的 `PUBLIC_FUNCTIONS`（`function-call`）调用，
+  不经过 ToolRegistry，也不暴露给 Agent。
 
-配套规则 `rules/hackernews.md`：用户提到 HN / Hacker News / harkernews 时引导使用本工具。
+## CLI 用法
+
+```bash
+hn list                                   # 热门（top），默认 20 条
+hn list --type new --limit 30             # 最新 30 条
+hn list --type best --sort score          # 最佳，按分数排序
+hn list --type ask|show|job|poll          # 其它分类
+hn list --offset 20                       # 分页
+hn item <id>                              # 文章详情 + 评论树
+hn item <id> --no-comments                # 只看详情
+hn item <id> --max-comments 10 --depth 1  # 收敛评论
+hn search "rust async"                    # 关键词搜索
+hn search "llm" --sort date --limit 10    # 按时间排序
+hn fetch <url>                            # 抓取原文并转为 Markdown
+hn fetch <url> --mode complete            # 保留链接
+```
+
+- `list --type`：`top`（默认）/`new`/`best`/`ask`/`show`/`job`/`poll`
+- `list --sort`：`default`/`score`/`comments`/`time`/`time_asc`
+- `search --sort`：`relevance`（默认）/`date`/`score`/`comments`
+- `fetch --mode`：`text`（默认，移除链接 URL）/`complete`（保留链接）
+- 任意子命令加 `--json` 输出结构化 JSON
+
+若 `hn` 命令不存在（安装钩子未生效），手动执行：
+
+```bash
+cd ~/.jarvis/plugins/hackernews && uv tool install -e . --force
+```
 
 ## 前端侧边栏
 
 插件自带侧边栏视图（`frontend/sidebar_view.js`，在 `config.yaml` 的 `frontend.sidebar_views` 声明），
 在 Jarvis 工作区侧边栏点击「Hacker News」图标即可使用：
 
-- 分类标签切换（热门 / 最新 / 最佳 / Ask / Show / 招聘 / 投票），支持「加载更多」分页；
+- 分类标签切换（热门 / 最新 / 最佳 / Ask / Show / 招聘），支持「加载更多」分页；
 - 关键词搜索（Algolia）；
-- 点击条目查看详情与评论树；
+- 点击条目查看详情与评论树，并抓取原文 Markdown 渲染到宿主工作区预览 pane
+  （`window.__jarvisOpenMarkdownPane`）；
 - **AI 总结**：一键「今日 / 本周 / 本月」，抓取时间窗口内的高分文章并自动创建 Agent 提炼关键信息。
 
 前端通过 gateway 的 `/api/plugins/{node}/function-call` 调用 `plugin/api.py` 中
-`PUBLIC_FUNCTIONS` 白名单内的 `ui_list` / `ui_item` / `ui_search` / `digest`，
+`PUBLIC_FUNCTIONS` 白名单内的 `ui_list` / `ui_item` / `ui_search` / `digest` / `fetch_markdown`，
 不经过 ToolRegistry，也不暴露给 Agent。
 
 ## 示例
@@ -48,5 +76,7 @@ HN 搜索 rust
 
 ## 说明
 
-- 纯标准库实现，无第三方依赖，无需 API Key。
+- 列表/详情/搜索为纯标准库实现，无第三方依赖，无需 API Key。
+- `hn fetch` 抓原文依赖 Playwright（首次运行会询问是否安装）；拒绝时降级 requests，
+  无法获取 JS 动态渲染内容。
 - 评论抓取为广度优先、限量拉取，避免大帖请求过多。

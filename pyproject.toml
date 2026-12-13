@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hackernews"
+version = "0.6.0"
+description = "Hacker News CLI——浏览 HN 文章、查看详情与评论、搜索、抓取原文并转为 Markdown"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "skyfire" }]
+dependencies = []
+
+[project.scripts]
+hn = "hn_cli:main"
+
+[tool.setuptools]
+# plugin/ 下的模块作为顶层模块安装（hn_cli / api）
+package-dir = { "" = "plugin" }
+py-modules = ["hn_cli", "api"]
