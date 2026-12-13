@@ -7,7 +7,7 @@ description: >-
   可列出热门/最新/最佳/Ask HN/Show HN/招聘/投票文章，查看单篇文章详情与评论树，
   按关键词搜索文章，并可抓取文章原文正文。用户说「Hacker News」「HN」「harkernews」
   「看看 HN 热门」「HN 搜索 xxx」等时使用。
-version: 0.2.0
+version: 0.3.0
 license: MIT
 tool_load_dirs:
   - "{{plugin_dir}}/tools"

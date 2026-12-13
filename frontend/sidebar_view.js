@@ -25,6 +25,21 @@ const PERIODS = [
   { key: "week", label: "本周" },
   { key: "month", label: "本月" },
 ];
+// 列表排序方式（与 plugin/api.py 的 SORT_MODES 对应）
+const SORTS = [
+  { key: "default", label: "官方顺序" },
+  { key: "score", label: "分数" },
+  { key: "comments", label: "评论数" },
+  { key: "time", label: "最新发布" },
+  { key: "time_asc", label: "最早发布" },
+];
+// 搜索排序方式（与 ui_search 的 sort 对应）
+const SEARCH_SORTS = [
+  { key: "relevance", label: "相关度" },
+  { key: "date", label: "时间" },
+  { key: "score", label: "分数" },
+  { key: "comments", label: "评论数" },
+];
 // 复刻 App.vue 的 gateway 地址解析（侧边栏组件无 props 注入，需自行解析）
 function parseGatewayAddress(address) {
   address = (address || "").trim();
@@ -163,7 +178,13 @@ export default {
     return {
       tabs: TABS,
       periods: PERIODS,
+      sorts: SORTS,
+      searchSorts: SEARCH_SORTS,
       tab: "top",
+      // 列表排序（官方顺序 / 分数 / 评论数 / 最新 / 最早）
+      sort: "default",
+      // 搜索排序（相关度 / 时间 / 分数 / 评论数）
+      searchSort: "relevance",
       nodes: [],
       nodeId: "master",
       loading: false,
@@ -230,6 +251,15 @@ export default {
       this.searchQuery = "";
       this.refresh();
     },
+    // 切换列表排序：重新拉取第一页
+    onSortChange() {
+      this.refresh();
+    },
+    // 切换搜索排序：重新搜索
+    onSearchSortChange() {
+      if (!this.isSearchMode) return;
+      this.refresh();
+    },
     async refresh() {
       this.offset = 0;
       this.items = [];
@@ -250,7 +280,11 @@ export default {
         if (this.isSearchMode) {
           const res = await callFunction(
             "ui_search",
-            { query: this.searchQuery.trim(), limit: this.limit },
+            {
+              query: this.searchQuery.trim(),
+              limit: this.limit,
+              sort: this.searchSort,
+            },
             this.nodeId,
           );
           const data = res.data || {};
@@ -261,7 +295,12 @@ export default {
           const offset = reset ? 0 : this.offset;
           const res = await callFunction(
             "ui_list",
-            { story_type: this.tab, limit: this.limit, offset },
+            {
+              story_type: this.tab,
+              limit: this.limit,
+              offset,
+              sort: this.sort,
+            },
             this.nodeId,
           );
           const data = res.data || {};
@@ -440,13 +479,26 @@ export default {
         style="padding:5px 8px;background:#333;color:#ddd;border:none;border-radius:4px;cursor:pointer;font-size:12px;">×</button>
     </div>
 
-    <!-- 分类标签 -->
-    <div v-if="!isSearchMode" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">
+    <!-- 分类标签 + 排序 -->
+    <div v-if="!isSearchMode" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;align-items:center;">
       <button v-for="t in tabs" :key="t.key" @click="switchTab(t.key)"
         :style="{padding:'3px 8px',border:'none',borderRadius:'4px',cursor:'pointer',fontSize:'11px',
                  background: tab===t.key ? '#0b5fff' : '#333', color: tab===t.key ? '#fff' : '#ddd'}">
         {{ t.label }}
       </button>
+      <select v-model="sort" @change="onSortChange" :disabled="loading" title="排序方式"
+        style="margin-left:auto;padding:3px 6px;background:#1e1e1e;color:#ddd;border:1px solid #444;border-radius:4px;font-size:11px;">
+        <option v-for="s in sorts" :key="s.key" :value="s.key">排序：{{ s.label }}</option>
+      </select>
+    </div>
+
+    <!-- 搜索模式下的排序 -->
+    <div v-if="isSearchMode" style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
+      <span style="font-size:11px;color:#888;">排序</span>
+      <select v-model="searchSort" @change="onSearchSortChange" :disabled="loading"
+        style="flex:1;min-width:0;padding:3px 6px;background:#1e1e1e;color:#ddd;border:1px solid #444;border-radius:4px;font-size:11px;">
+        <option v-for="s in searchSorts" :key="s.key" :value="s.key">{{ s.label }}</option>
+      </select>
     </div>
 
     <!-- 总结按钮 -->

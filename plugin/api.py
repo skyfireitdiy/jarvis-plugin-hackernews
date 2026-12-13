@@ -96,8 +96,48 @@ def _summarize_item(item: dict | None) -> dict:
     }
 
 
-def list_stories(story_type: str = "top", limit: int = 20, offset: int = 0) -> dict:
-    """列出某分类文章（limit 上限 100，offset 为起始下标）。"""
+# 列表排序方式 -> 说明（score/comments/time 为降序，time_asc 为升序）
+SORT_MODES = {
+    "default": "官方顺序",
+    "score": "分数高→低",
+    "comments": "评论多→少",
+    "time": "最新发布",
+    "time_asc": "最早发布",
+}
+
+
+def _sort_stories(stories: list[dict], sort: str) -> list[dict]:
+    """按指定方式排序文章列表（纯函数，便于测试）。
+
+    - default：保持官方列表顺序（不排序）
+    - score / comments：降序，缺失值按 0 处理
+    - time：按 timestamp 降序（最新在前）；time_asc：升序
+    未知取值回退 default。
+    """
+    key = (sort or "default").strip().lower() or "default"
+    if key not in SORT_MODES or key == "default":
+        return stories
+    if key == "score":
+        return sorted(stories, key=lambda s: (s.get("score") or 0), reverse=True)
+    if key == "comments":
+        return sorted(stories, key=lambda s: (s.get("comments") or 0), reverse=True)
+    if key in ("time", "time_asc"):
+        # 无 timestamp 的条目统一置底，避免污染排序
+        with_ts = [s for s in stories if s.get("timestamp")]
+        without_ts = [s for s in stories if not s.get("timestamp")]
+        with_ts.sort(key=lambda s: s.get("timestamp"), reverse=(key == "time"))
+        return with_ts + without_ts
+    return stories
+
+
+def list_stories(
+    story_type: str = "top", limit: int = 20, offset: int = 0, sort: str = "default"
+) -> dict:
+    """列出某分类文章（limit 上限 100，offset 为起始下标，sort 见 SORT_MODES）。
+
+    说明：sort=default 时按官方列表顺序分页；其他排序方式需要拿到足够多的条目
+    才能保证全局顺序正确，故会先抓取前 ``limit + offset`` 条（上限 200）再排序切片。
+    """
     try:
         key = _story_type_key(story_type)
     except ValueError as e:
@@ -105,20 +145,45 @@ def list_stories(story_type: str = "top", limit: int = 20, offset: int = 0) -> d
     api_name, label = STORY_TYPES[key]
     limit = max(1, min(int(limit or 20), 100))
     offset = max(0, int(offset or 0))
+    sort_key = (sort or "default").strip().lower() or "default"
+    if sort_key not in SORT_MODES:
+        sort_key = "default"
     try:
         ids = _http_get_json(f"{FIREBASE_BASE}/{api_name}.json") or []
-        picked = ids[offset : offset + limit]
+        if sort_key == "default":
+            picked = ids[offset : offset + limit]
+        else:
+            # 排序模式下先取前 fetch_n 条，排序后再按 offset/limit 切片
+            fetch_n = min(len(ids), max(limit + offset, limit))
+            fetch_n = min(fetch_n, 200)
+            picked = ids[:fetch_n]
         if not picked:
             return {
                 "success": True,
-                "data": {"type": key, "label": label, "total": len(ids), "offset": offset, "items": []},
+                "data": {
+                    "type": key,
+                    "label": label,
+                    "total": len(ids),
+                    "offset": offset,
+                    "sort": sort_key,
+                    "items": [],
+                },
             }
         with ThreadPoolExecutor(max_workers=min(10, len(picked))) as pool:
             items = list(pool.map(lambda i: _http_get_json(f"{FIREBASE_BASE}/item/{i}.json"), picked))
         stories = [_summarize_item(it) for it in items if it]
+        if sort_key != "default":
+            stories = _sort_stories(stories, sort_key)[offset : offset + limit]
         return {
             "success": True,
-            "data": {"type": key, "label": label, "total": len(ids), "offset": offset, "items": stories},
+            "data": {
+                "type": key,
+                "label": label,
+                "total": len(ids),
+                "offset": offset,
+                "sort": sort_key,
+                "items": stories,
+            },
         }
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": f"获取列表失败: {e}"}
@@ -316,9 +381,14 @@ def digest(period: str = "day", limit: int = 30) -> dict:
     }
 
 
-def ui_list(story_type: str = "top", limit: int = 20, offset: int = 0) -> dict:
-    """前端列表（与 list_stories 等价，供插件前端代理调用）。"""
-    return list_stories(story_type=story_type, limit=limit, offset=offset)
+def ui_list(
+    story_type: str = "top", limit: int = 20, offset: int = 0, sort: str = "default"
+) -> dict:
+    """前端列表（与 list_stories 等价，供插件前端代理调用）。
+
+    sort: default（官方顺序）/ score（分数）/ comments（评论数）/ time（最新）/ time_asc（最早）
+    """
+    return list_stories(story_type=story_type, limit=limit, offset=offset, sort=sort)
 
 
 def ui_item(item_id: int, with_comments: bool = True, max_comments: int = 30, depth: int = 2) -> dict:
@@ -327,7 +397,19 @@ def ui_item(item_id: int, with_comments: bool = True, max_comments: int = 30, de
 
 
 def ui_search(query: str, limit: int = 20, sort: str = "relevance") -> dict:
-    """前端搜索（与 search_stories 等价）。"""
+    """前端搜索（与 search_stories 等价）。
+
+    sort: relevance（相关度）/ date（时间新→旧）/ score（分数）/ comments（评论数）
+    """
+    if (sort or "").strip().lower() in ("score", "comments"):
+        # Algolia 搜索只支持 relevance/date，其余排序在本地结果上做
+        res = search_stories(query, limit=limit, sort="relevance")
+        if not res.get("success"):
+            return res
+        data = res.get("data") or {}
+        data["items"] = _sort_stories(data.get("items") or [], sort)
+        data["sort"] = (sort or "").strip().lower()
+        return {"success": True, "data": data}
     return search_stories(query, limit=limit, sort=sort)
 
 
