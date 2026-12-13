@@ -113,6 +113,34 @@ async function callFunction(functionName, args, nodeId) {
   }
   return payload;
 }
+// 生成「当前列表」总结提示词：把用户当前看到的列表（含筛选/排序/分类上下文）交给 Agent
+function buildListSummaryPrompt(ctx) {
+  const items = (ctx && ctx.items) || [];
+  const sortLabel = (ctx && ctx.sortLabel) || "";
+  const lines = [];
+  const scope = ctx && ctx.isSearch
+    ? `搜索「${ctx.query}」的结果`
+    : `「${ctx.tabLabel || ""}」分类`;
+  lines.push(
+    `请总结以下 Hacker News 列表：${scope}，排序方式「${sortLabel}」，共 ${items.length} 条（列表总数 ${ctx.total ?? items.length}）。`,
+  );
+  lines.push("");
+  lines.push("## 要求");
+  lines.push("1. 先用 2-3 句话给出整体概览（这批内容主要在讨论什么）。");
+  lines.push("2. 按主题归类（如 AI/编程语言/安全/硬件/创业/科学等），每个主题 2-4 条要点，说明「发生了什么 + 为什么值得关注」。");
+  lines.push("3. 挑出 3-5 条最值得关注的条目，说明理由（结合分数/评论数判断热度），并给出 HN 链接。");
+  lines.push("4. 若列表呈现明显倾向（如集中在某技术/某公司/某争议），指出并解释。");
+  lines.push("5. 最后给出一句话观察（这批内容反映的趋势或信号）。");
+  lines.push("6. 只基于给定列表，不要编造；需要细节时可调用 hackernews 工具（action=item 传 id 看详情与评论，action=fetch 传 url 抓原文）。");
+  lines.push("");
+  lines.push("## 列表内容");
+  items.forEach((it, i) => {
+    lines.push(
+      `${i + 1}. ${it.title}（${it.score ?? "-"}分 / ${it.comments ?? "-"}评论 / by ${it.by || "-"} / ${it.time || "-"}）\n   ${it.url}\n   HN: ${it.hn_url} (id=${it.id})`,
+    );
+  });
+  return lines.join("\n");
+}
 // 生成「总结」提示词：把文章列表交给 Agent 提炼关键信息
 function buildDigestPrompt(periodLabel, data) {
   const items = (data && data.items) || [];
@@ -204,6 +232,8 @@ export default {
       comments: [],
       // 总结
       digestBusy: false,
+      // 当前列表总结进行中
+      listSummaryBusy: false,
       // 单条 AI 总结进行中的条目（按 item id 记录，避免重复点击）
       itemBusy: {},
     };
@@ -216,6 +246,12 @@ export default {
       return this.isSearchMode
         ? `搜索结果`
         : (this.tabs.find((t) => t.key === this.tab) || {}).label || "";
+    },
+    // 当前排序方式的显示名
+    sortLabel() {
+      const list = this.isSearchMode ? this.searchSorts : this.sorts;
+      const key = this.isSearchMode ? this.searchSort : this.sort;
+      return (list.find((s) => s.key === key) || {}).label || key || "";
     },
   },
   mounted() {
@@ -421,7 +457,46 @@ export default {
         this.digestBusy = false;
       }
     },
-    // 单篇文章「AI 总结」：为这条文章创建 Agent 阅读原文与讨论并输出结构化总结
+    // 总结「当前列表」：把用户当前看到的条目（已按分类/排序/搜索筛选）交给 Agent
+    async summarizeCurrentList() {
+      const items = this.items || [];
+      if (!items.length) {
+        this.error = "当前列表为空，无法总结";
+        return;
+      }
+      if (this.listSummaryBusy) return;
+      this.listSummaryBusy = true;
+      this.error = "";
+      this.message = "";
+      try {
+        const prompt = buildListSummaryPrompt({
+          items,
+          isSearch: this.isSearchMode,
+          query: this.searchQuery.trim(),
+          tabLabel: this.title,
+          sortLabel: this.sortLabel,
+          total: this.total,
+        });
+        const scopeName = this.isSearchMode
+          ? `搜索-${this.searchQuery.trim()}`.slice(0, 20)
+          : this.title;
+        const r = await this.createSummaryAgent(
+          prompt,
+          `HN 列表总结-${scopeName}`.slice(0, 60),
+        );
+        if (r.ok) {
+          this.message = `已创建 Agent 总结当前列表（${items.length} 条）`;
+        } else if (r.cancelled) {
+          this.message = "已取消";
+        } else {
+          this.error = "列表总结失败: " + r.error;
+        }
+      } catch (e) {
+        this.error = "列表总结失败: " + String((e && e.message) || e);
+      } finally {
+        this.listSummaryBusy = false;
+      }
+    },
     async summarizeItem(it) {
       if (!it || !it.id) return;
       const key = String(it.id);
@@ -515,9 +590,17 @@ export default {
     <div v-if="error" style="font-size:11px;color:#f87171;margin-bottom:8px;">{{ error }}</div>
     <div v-if="message" style="font-size:11px;color:#58a6ff;margin-bottom:8px;">{{ message }}</div>
 
-    <!-- 列表 -->
-    <div style="font-size:11px;color:#888;margin-bottom:6px;">
-      {{ title }} <span v-if="total">· 共 {{ total }} 条</span>
+    <!-- 列表标题 + 当前列表总结 -->
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+      <div style="font-size:11px;color:#888;">
+        {{ title }} <span v-if="total">· 共 {{ total }} 条</span>
+        <span v-if="items.length"> · 已加载 {{ items.length }} 条 · 排序：{{ sortLabel }}</span>
+      </div>
+      <button v-if="items.length" @click="summarizeCurrentList" :disabled="listSummaryBusy"
+        title="把当前列表（含分类/排序/搜索筛选结果）交给 Agent 总结"
+        style="flex-shrink:0;padding:2px 8px;background:#2d6a4f;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:11px;">
+        {{ listSummaryBusy ? '处理中…' : 'AI 总结当前列表' }}
+      </button>
     </div>
     <div v-if="!items.length && !loading" style="color:#888;font-size:12px;padding:12px 0;">暂无数据</div>
     <div v-for="(it, i) in items" :key="it.id" @click="openItem(it)"
