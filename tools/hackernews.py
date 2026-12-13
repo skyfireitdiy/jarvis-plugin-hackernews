@@ -14,18 +14,43 @@ import sys
 from typing import Any
 
 
+def _api_path() -> str:
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugin", "api.py"
+    )
+
+
 def _load_api():
-    """按文件路径加载 plugin/api.py（plugin/ 不在 sys.path）。"""
-    if "hackernews_plugin_api" in sys.modules:
-        return sys.modules["hackernews_plugin_api"]
-    api_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugin", "api.py")
+    """按文件路径加载 plugin/api.py（plugin/ 不在 sys.path）。
+
+    注意：每次调用都重新加载，不复用 sys.modules 中的旧模块。
+    原因：gateway 的插件私有功能层（NodeConnectionManager._load_plugin_api）
+    也把 api.py 注册为 ``plugin_api_<name>`` 并常驻进程；若本工具缓存模块对象，
+    插件升级/修改 api.py 后进程内仍是旧代码，会出现
+    ``module 'hackernews_plugin_api' has no attribute 'fetch_article'`` 这类
+    属性缺失错误。重新加载可保证工具始终与磁盘上的 api.py 一致。
+    """
+    api_path = _api_path()
     spec = importlib.util.spec_from_file_location("hackernews_plugin_api", api_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载插件 API: {api_path}")
     module = importlib.util.module_from_spec(spec)
+    # 先注册再执行，兼容模块内部可能的自引用；执行完覆盖为最新对象
     sys.modules["hackernews_plugin_api"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _get_api_func(api: Any, name: str):
+    """取 api 模块中的函数；缺失时强制重新加载一次（自愈旧模块缓存）。"""
+    fn = getattr(api, name, None)
+    if callable(fn):
+        return fn
+    fresh = _load_api()
+    fn = getattr(fresh, name, None)
+    if callable(fn):
+        return fn
+    return None
 
 
 def _fmt_story_line(idx: int, it: dict) -> str:
@@ -69,7 +94,19 @@ class HackernewsTool:
             "max_comments": {"type": "integer", "description": "item 时最多拉取评论条数，默认 30，最大 200"},
             "depth": {"type": "integer", "description": "item 时评论树最大层级，默认 2，最大 6"},
             "query": {"type": "string", "description": "search 时的搜索关键词"},
-            "sort": {"type": "string", "enum": ["relevance", "date"], "description": "search 排序，默认 relevance"},
+            "sort": {
+                "type": "string",
+                "enum": [
+                    "relevance",
+                    "date",
+                    "score",
+                    "comments",
+                    "default",
+                    "time",
+                    "time_asc",
+                ],
+                "description": "排序：list 用 default/score/comments/time/time_asc；search 用 relevance/date/score/comments",
+            },
             "url": {"type": "string", "description": "fetch 时的目标链接"},
             "max_chars": {"type": "integer", "description": "fetch 时正文最大字符数，默认 8000"},
         },
@@ -85,17 +122,27 @@ class HackernewsTool:
         try:
             api = _load_api()
             action = (args or {}).get("action", "list")
+
+            def _fn(name: str):
+                f = _get_api_func(api, name)
+                if f is None:
+                    raise RuntimeError(
+                        f"插件 API 缺少函数 {name}，请检查 plugin/api.py 是否完整"
+                    )
+                return f
+
             if action == "list":
-                res = api.list_stories(
+                res = _fn("list_stories")(
                     story_type=args.get("type", "top"),
                     limit=args.get("limit", 20),
                     offset=args.get("offset", 0),
+                    sort=args.get("sort", "default"),
                 )
                 return self._render_list(res)
             if action == "item":
                 if args.get("id") is None:
                     return {"success": False, "stdout": "", "stderr": "item 操作需要 id"}
-                res = api.get_item(
+                res = _fn("get_item")(
                     args["id"],
                     with_comments=args.get("with_comments", True),
                     max_comments=args.get("max_comments", 30),
@@ -103,10 +150,16 @@ class HackernewsTool:
                 )
                 return self._render_item(res)
             if action == "search":
-                res = api.search_stories(args.get("query", ""), limit=args.get("limit", 20), sort=args.get("sort", "relevance"))
+                res = _fn("search_stories")(
+                    args.get("query", ""),
+                    limit=args.get("limit", 20),
+                    sort=args.get("sort", "relevance"),
+                )
                 return self._render_search(res)
             if action == "fetch":
-                res = api.fetch_article(args.get("url", ""), max_chars=args.get("max_chars", 8000))
+                res = _fn("fetch_article")(
+                    args.get("url", ""), max_chars=args.get("max_chars", 8000)
+                )
                 return self._render_fetch(res)
             return {"success": False, "stdout": "", "stderr": f"未知 action: {action}"}
         except Exception as e:  # noqa: BLE001
