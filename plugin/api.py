@@ -1,0 +1,343 @@
+"""Hacker News 插件私有功能实现。
+
+数据来源（与 skyfireitdiy/hacker_news_quick_read 一致）：
+- 官方 Firebase API：https://hacker-news.firebaseio.com/v0
+  - {type}.json         -> 文章 id 列表（topstories/newstories/beststories/askstories/showstories/jobstories）
+  - item/{id}.json      -> 单条 item（story/comment/poll/job...）
+- Algolia 搜索：https://hn.algolia.com/api/v1/search
+- 原文正文抓取：标准库 urllib + 简易 HTML 转文本
+
+所有函数返回 dict：{"success": bool, "data"/"message"/"error": ...}。
+PUBLIC_FUNCTIONS 为 gateway 前端代理可调用的白名单。
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+FIREBASE_BASE = "https://hacker-news.firebaseio.com/v0"
+ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search"
+ITEM_URL = "https://news.ycombinator.com/item?id={id}"
+USER_AGENT = "Mozilla/5.0 (compatible; JarvisHackerNewsBot/1.0)"
+TIMEOUT = 15
+
+# 支持的列表类型 -> 说明
+STORY_TYPES = {
+    "top": ("topstories", "热门"),
+    "new": ("newstories", "最新"),
+    "best": ("beststories", "最佳"),
+    "ask": ("askstories", "Ask HN"),
+    "show": ("showstories", "Show HN"),
+    "job": ("jobstories", "招聘"),
+    "poll": ("pollstories", "投票"),
+}
+
+
+def _http_get_json(url: str) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _http_get_text(url: str) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
+        raw = resp.read()
+        charset = resp.headers.get_content_charset() or "utf-8"
+    return raw.decode(charset, errors="replace")
+
+
+def _fmt_time(ts: int | None) -> str:
+    if not ts:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def _story_type_key(story_type: str) -> str:
+    key = (story_type or "top").strip().lower()
+    if key in STORY_TYPES:
+        return key
+    # 兼容直接传 topstories 等
+    for k, (api_name, _) in STORY_TYPES.items():
+        if key == api_name:
+            return k
+    raise ValueError(f"不支持的类型: {story_type}，可选: {', '.join(STORY_TYPES)}")
+
+
+def _summarize_item(item: dict | None) -> dict:
+    if not item:
+        return {}
+    return {
+        "id": item.get("id"),
+        "title": item.get("title") or item.get("text", "")[:80],
+        "type": item.get("type"),
+        "url": item.get("url") or ITEM_URL.format(id=item.get("id")),
+        "hn_url": ITEM_URL.format(id=item.get("id")),
+        "by": item.get("by"),
+        "score": item.get("score"),
+        "comments": item.get("descendants", 0),
+        "time": _fmt_time(item.get("time")),
+        "timestamp": item.get("time"),
+    }
+
+
+def list_stories(story_type: str = "top", limit: int = 20, offset: int = 0) -> dict:
+    """列出某分类文章（limit 上限 100，offset 为起始下标）。"""
+    try:
+        key = _story_type_key(story_type)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    api_name, label = STORY_TYPES[key]
+    limit = max(1, min(int(limit or 20), 100))
+    offset = max(0, int(offset or 0))
+    try:
+        ids = _http_get_json(f"{FIREBASE_BASE}/{api_name}.json") or []
+        picked = ids[offset : offset + limit]
+        if not picked:
+            return {
+                "success": True,
+                "data": {"type": key, "label": label, "total": len(ids), "offset": offset, "items": []},
+            }
+        with ThreadPoolExecutor(max_workers=min(10, len(picked))) as pool:
+            items = list(pool.map(lambda i: _http_get_json(f"{FIREBASE_BASE}/item/{i}.json"), picked))
+        stories = [_summarize_item(it) for it in items if it]
+        return {
+            "success": True,
+            "data": {"type": key, "label": label, "total": len(ids), "offset": offset, "items": stories},
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"获取列表失败: {e}"}
+
+
+def _flatten_comments(kids: list[int], max_comments: int, depth_limit: int, base_depth: int = 0) -> list[dict]:
+    """广度优先拉取评论，返回扁平列表（带 depth），最多 max_comments 条。"""
+    out: list[dict] = []
+    if not kids:
+        return out
+    frontier = [(kid, base_depth) for kid in kids]
+    while frontier and len(out) < max_comments:
+        batch = frontier[: max_comments - len(out)]
+        frontier = frontier[len(batch):]
+        with ThreadPoolExecutor(max_workers=min(10, len(batch))) as pool:
+            items = list(pool.map(lambda pair: (pair[1], _http_get_json(f"{FIREBASE_BASE}/item/{pair[0]}.json")), batch))
+        for depth, it in items:
+            if not it or it.get("deleted") or it.get("dead"):
+                continue
+            out.append(
+                {
+                    "id": it.get("id"),
+                    "by": it.get("by"),
+                    "depth": depth,
+                    "time": _fmt_time(it.get("time")),
+                    "text": _strip_html(it.get("text", "")),
+                    "kids": it.get("kids") or [],
+                }
+            )
+            if depth + 1 < depth_limit:
+                frontier.extend((k, depth + 1) for k in (it.get("kids") or []))
+    return out
+
+
+def get_item(item_id: int, with_comments: bool = True, max_comments: int = 30, depth: int = 2) -> dict:
+    """获取文章详情，可选附带评论树（扁平化，带 depth 缩进）。"""
+    try:
+        item_id = int(item_id)
+    except (TypeError, ValueError):
+        return {"success": False, "error": "item_id 必须是整数"}
+    try:
+        item = _http_get_json(f"{FIREBASE_BASE}/item/{item_id}.json")
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"获取文章失败: {e}"}
+    if not item:
+        return {"success": False, "error": f"文章 {item_id} 不存在"}
+    story = _summarize_item(item)
+    story["text"] = _strip_html(item.get("text", ""))
+    if with_comments and item.get("kids"):
+        try:
+            story["comment_list"] = _flatten_comments(
+                item["kids"], max(1, min(int(max_comments or 30), 200)), max(1, min(int(depth or 2), 6))
+            )
+        except Exception as e:  # noqa: BLE001
+            story["comment_list"] = []
+            story["comment_error"] = str(e)
+    return {"success": True, "data": story}
+
+
+def search_stories(query: str, limit: int = 20, sort: str = "relevance") -> dict:
+    """用 Algolia 搜索 HN 文章；sort 可选 relevance/date。"""
+    if not query or not str(query).strip():
+        return {"success": False, "error": "query 不能为空"}
+    limit = max(1, min(int(limit or 20), 100))
+    endpoint = "search" if (sort or "relevance") != "date" else "search_by_date"
+    params = urllib.parse.urlencode(
+        {"query": query, "tags": "story", "hitsPerPage": limit, "page": 0},
+    )
+    url = f"https://hn.algolia.com/api/v1/{endpoint}?{params}"
+    try:
+        data = _http_get_json(url)
+        hits = data.get("hits") or []
+        items = []
+        for h in hits:
+            items.append(
+                {
+                    "id": h.get("objectID"),
+                    "title": h.get("title") or h.get("story_title") or "",
+                    "url": h.get("url") or ITEM_URL.format(id=h.get("objectID")),
+                    "hn_url": ITEM_URL.format(id=h.get("objectID")),
+                    "by": h.get("author"),
+                    "score": h.get("points"),
+                    "comments": h.get("num_comments", 0),
+                    "time": (h.get("created_at") or "").replace("T", " ").replace("Z", ""),
+                    "timestamp": None,
+                }
+            )
+        return {"success": True, "data": {"query": query, "nb_hits": data.get("nbHits"), "items": items}}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"搜索失败: {e}"}
+
+
+def fetch_article(url: str, max_chars: int = 8000) -> dict:
+    """抓取文章原文链接的正文文本（去脚本/样式，压缩空白）。"""
+    if not url:
+        return {"success": False, "error": "url 不能为空"}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {"success": False, "error": "仅支持 http/https 链接"}
+    try:
+        page = _http_get_text(url)
+    except urllib.error.HTTPError as e:
+        return {"success": False, "error": f"抓取失败: HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"抓取失败: {e}"}
+    text = _html_to_text(page)
+    truncated = False
+    if max_chars and len(text) > int(max_chars):
+        text = text[: int(max_chars)]
+        truncated = True
+    return {"success": True, "data": {"url": url, "content": text, "truncated": truncated, "length": len(text)}}
+
+
+# ---------- HTML 处理 ----------
+_TAG_RE = re.compile(r"<[^>]+>")
+_SCRIPT_RE = re.compile(r"<(script|style|noscript|template)\b[^>]*>.*?</\1>", re.S | re.I)
+_WS_RE = re.compile(r"[ \t\r\f\v]+")
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def _strip_html(s: str) -> str:
+    """HN 的 text 字段是转义后的 HTML 片段，转为纯文本。"""
+    if not s:
+        return ""
+    s = s.replace("<p>", "\n\n").replace("</p>", "")
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = _TAG_RE.sub("", s)
+    return html.unescape(s).strip()
+
+
+def _html_to_text(page: str) -> str:
+    page = _SCRIPT_RE.sub(" ", page)
+    page = re.sub(r"<(br|/p|/div|/li|/h[1-6]|/tr)\s*/?>", "\n", page, flags=re.I)
+    page = _TAG_RE.sub(" ", page)
+    page = html.unescape(page)
+    page = _WS_RE.sub(" ", page)
+    lines = [ln.strip() for ln in page.split("\n")]
+    text = "\n".join(ln for ln in lines if ln)
+    return _MULTI_NL_RE.sub("\n\n", text).strip()
+
+
+def digest(period: str = "day", limit: int = 30) -> dict:
+    """为前端「总结」准备数据：抓取指定时间窗口内的高分 HN 文章列表。
+
+    period: day / week / month，窗口内按分数取前 limit 条。
+    数据来源：Algolia search_by_date（tags=story），按时间过滤 + 按 points 排序。
+    返回 {"success": True, "data": {"period", "since", "items": [...]}}，供 Agent 提炼关键信息。
+    """
+    period = (period or "day").strip().lower()
+    windows = {"day": 24 * 3600, "week": 7 * 24 * 3600, "month": 30 * 24 * 3600}
+    if period not in windows:
+        return {"success": False, "error": f"不支持的周期: {period}，可选 day/week/month"}
+    limit = max(1, min(int(limit or 30), 100))
+    now = int(time.time())
+    since = now - windows[period]
+    params = urllib.parse.urlencode(
+        {
+            "tags": "story",
+            "numericFilters": f"created_at_i>{since}",
+            "hitsPerPage": min(1000, max(limit * 4, 100)),
+            "page": 0,
+        }
+    )
+    url = f"https://hn.algolia.com/api/v1/search?{params}"
+    try:
+        data = _http_get_json(url)
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"获取周期数据失败: {e}"}
+    hits = data.get("hits") or []
+    # 按分数降序，取前 limit 条
+    hits.sort(key=lambda h: (h.get("points") or 0), reverse=True)
+    items = []
+    for h in hits[:limit]:
+        items.append(
+            {
+                "id": h.get("objectID"),
+                "title": h.get("title") or "",
+                "url": h.get("url") or ITEM_URL.format(id=h.get("objectID")),
+                "hn_url": ITEM_URL.format(id=h.get("objectID")),
+                "by": h.get("author"),
+                "score": h.get("points"),
+                "comments": h.get("num_comments", 0),
+                "time": (h.get("created_at") or "").replace("T", " ").replace("Z", ""),
+            }
+        )
+    return {
+        "success": True,
+        "data": {
+            "period": period,
+            "since": _fmt_time(since),
+            "until": _fmt_time(now),
+            "total": len(hits),
+            "items": items,
+        },
+    }
+
+
+def ui_list(story_type: str = "top", limit: int = 20, offset: int = 0) -> dict:
+    """前端列表（与 list_stories 等价，供插件前端代理调用）。"""
+    return list_stories(story_type=story_type, limit=limit, offset=offset)
+
+
+def ui_item(item_id: int, with_comments: bool = True, max_comments: int = 30, depth: int = 2) -> dict:
+    """前端详情（与 get_item 等价）。"""
+    return get_item(item_id, with_comments=with_comments, max_comments=max_comments, depth=depth)
+
+
+def ui_search(query: str, limit: int = 20, sort: str = "relevance") -> dict:
+    """前端搜索（与 search_stories 等价）。"""
+    return search_stories(query, limit=limit, sort=sort)
+
+
+PUBLIC_FUNCTIONS = [
+    "list_stories",
+    "get_item",
+    "search_stories",
+    "fetch_article",
+    "digest",
+    "ui_list",
+    "ui_item",
+    "ui_search",
+]

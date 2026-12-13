@@ -1,0 +1,31 @@
+---
+id: hackernews
+name: Hacker News 助手
+description: >-
+  Hacker News（news.ycombinator.com）浏览助手，基于官方 Firebase API
+  （https://hacker-news.firebaseio.com/v0，参考 skyfireitdiy/hacker_news_quick_read）。
+  可列出热门/最新/最佳/Ask HN/Show HN/招聘/投票文章，查看单篇文章详情与评论树，
+  按关键词搜索文章，并可抓取文章原文正文。用户说「Hacker News」「HN」「harkernews」
+  「看看 HN 热门」「HN 搜索 xxx」等时使用。
+version: 0.1.0
+license: MIT
+tool_load_dirs:
+  - "{{plugin_dir}}/tools"
+rules_load_dirs:
+  - "{{plugin_dir}}/rules"
+logo: frontend/icon.svg
+frontend:
+  sidebar_views:
+    - id: hackernews
+      title: "Hacker News"
+      entry: sidebar_view.js
+      icon: frontend/icon.svg
+capabilities:
+  - name: "HN 文章列表"
+    description: "按 top/new/best/ask/show/job/poll 分类列出文章（支持条数与分页）"
+  - name: "HN 文章详情"
+    description: "查看单篇文章详情，可选拉取评论树"
+  - name: "HN 搜索"
+    description: "按关键词搜索 HN 文章标题/正文（Algolia 搜索接口）"
+  - name: "HN 原文抓取"
+    description: "抓取文章原文链接的正文文本"
