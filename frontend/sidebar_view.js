@@ -6,6 +6,7 @@
 //   3. 查看文章详情（含评论树）；
 //   4. 「总结」：按 日/周/月 抓取高分文章，创建 Agent 提炼关键信息
 //      （复用宿主 __jarvisOpenCreateAgentModal 预填提示词，用户确认后创建）。
+//   5. 每条文章右侧「AI 总结」：创建 Agent 阅读该篇文章（含评论）并输出结构化总结。
 // 认证：所有读写经宿主 window.__jarvisFetch，通过插件功能代理端点
 //       /api/plugins/{node}/function-call 调用插件私有功能层（plugin/api.py）。
 const PLUGIN = "hackernews";
@@ -120,6 +121,39 @@ function buildDigestPrompt(periodLabel, data) {
   });
   return lines.join("\n");
 }
+// 生成单篇文章「AI 总结」提示词：让 Agent 读原文 + HN 讨论并结构化输出
+function buildItemSummaryPrompt(it) {
+  const title = (it && it.title) || "(无标题)";
+  const lines = [];
+  lines.push(`请阅读并总结这篇 Hacker News 文章：「${title}」`);
+  lines.push("");
+  lines.push("## 文章信息");
+  lines.push(`- 标题：${title}`);
+  if (it && it.url) lines.push(`- 原文链接：${it.url}`);
+  if (it && it.hn_url) lines.push(`- HN 讨论：${it.hn_url} (id=${it.id})`);
+  if (it && (it.score != null || it.comments != null)) {
+    lines.push(`- 热度：${it.score ?? "-"} 分 / ${it.comments ?? "-"} 评论`);
+  }
+  if (it && (it.by || it.time)) lines.push(`- 作者/时间：${it.by || "-"} / ${it.time || "-"}`);
+  if (it && it.text) {
+    lines.push("");
+    lines.push("## 正文（HN 文本）");
+    lines.push(String(it.text).slice(0, 4000));
+  }
+  lines.push("");
+  lines.push("## 要求");
+  lines.push("1. 先给出 2-3 句话的核心结论（这篇讲什么、结论是什么）。");
+  lines.push("2. 提炼 3-6 条关键要点，每条一句话，突出事实与数据。");
+  lines.push("3. 总结 HN 评论区的主要观点与分歧（正反双方各列要点）。");
+  lines.push("4. 说明对开发者/技术选型的启示（如有）。");
+  lines.push("5. 只基于原文与讨论，不要编造；信息不足时明确说明。");
+  lines.push("");
+  lines.push(
+    `可用工具：hackernews（action=item 传 item_id=${it && it.id} 获取详情与评论树；action=fetch 传 url 抓取原文正文）。`,
+  );
+  return lines.join("\n");
+}
+
 export default {
   name: "HackerNewsSidebarView",
   props: {
@@ -149,6 +183,8 @@ export default {
       comments: [],
       // 总结
       digestBusy: false,
+      // 单条 AI 总结进行中的条目（按 item id 记录，避免重复点击）
+      itemBusy: {},
     };
   },
   computed: {
@@ -284,6 +320,32 @@ export default {
         /* ignore */
       }
     },
+    // 公共：把提示词交给宿主创建 Agent（优先弹窗让用户确认，其次直接创建）
+    // 返回 { ok: boolean, cancelled?: boolean, error?: string }
+    async createSummaryAgent(prompt, agentName) {
+      const openModal =
+        typeof window !== "undefined" && window.__jarvisOpenCreateAgentModal;
+      const create =
+        typeof window !== "undefined" && window.__jarvisCreateAgentForTask;
+      if (typeof openModal !== "function" && typeof create !== "function") {
+        return { ok: false, error: "宿主未提供创建 Agent 通道，请更新 Jarvis 前端" };
+      }
+      const workingDir = (this.workingDir || "").trim() || ".";
+      const prefill = {
+        workingDir,
+        task: prompt,
+        name: agentName,
+        nodeId: this.nodeId,
+      };
+      if (typeof openModal === "function") {
+        const r = await openModal(prefill);
+        if (r && r.confirmed) return { ok: true };
+        return { ok: false, cancelled: true };
+      }
+      const r = await create(prefill);
+      if (r && r.success) return { ok: true };
+      return { ok: false, error: (r && r.error) || "创建失败" };
+    },
     // 创建 Agent 提炼关键信息（日/周/月）
     async digest(period) {
       if (this.digestBusy) return;
@@ -304,38 +366,45 @@ export default {
           return;
         }
         const prompt = buildDigestPrompt(periodLabel, data);
-        const openModal =
-          typeof window !== "undefined" && window.__jarvisOpenCreateAgentModal;
-        const create =
-          typeof window !== "undefined" && window.__jarvisCreateAgentForTask;
-        if (typeof openModal !== "function" && typeof create !== "function") {
-          this.error = "宿主未提供创建 Agent 通道，请更新 Jarvis 前端";
-          return;
-        }
-        const workingDir = (this.workingDir || "").trim() || ".";
-        const prefill = {
-          workingDir,
-          task: prompt,
-          name: `HN ${periodLabel}总结`,
-          nodeId: this.nodeId,
-        };
         this.message = "请在弹出的创建 Agent 窗口中确认…";
-        if (typeof openModal === "function") {
-          const r = await openModal(prefill);
-          this.message =
-            r && r.confirmed ? `已创建 Agent 提炼${periodLabel}关键信息` : "已取消";
+        const r = await this.createSummaryAgent(prompt, `HN ${periodLabel}总结`);
+        if (r.ok) {
+          this.message = `已创建 Agent 提炼${periodLabel}关键信息`;
+        } else if (r.cancelled) {
+          this.message = "已取消";
         } else {
-          const r = await create(prefill);
-          this.message =
-            r && r.success
-              ? `已创建 Agent 提炼${periodLabel}关键信息`
-              : "失败: " + ((r && r.error) || "创建失败");
-          if (!(r && r.success)) this.error = this.message;
+          this.message = "失败: " + r.error;
+          this.error = this.message;
         }
       } catch (e) {
         this.error = "总结失败: " + String((e && e.message) || e);
       } finally {
         this.digestBusy = false;
+      }
+    },
+    // 单篇文章「AI 总结」：为这条文章创建 Agent 阅读原文与讨论并输出结构化总结
+    async summarizeItem(it) {
+      if (!it || !it.id) return;
+      const key = String(it.id);
+      if (this.itemBusy[key]) return;
+      this.itemBusy = { ...this.itemBusy, [key]: true };
+      this.error = "";
+      this.message = "";
+      try {
+        const prompt = buildItemSummaryPrompt(it);
+        const shortTitle = String(it.title || "").slice(0, 24);
+        const r = await this.createSummaryAgent(prompt, `HN 总结-${shortTitle}`);
+        if (r.ok) {
+          this.message = `已创建 Agent 总结「${shortTitle}」`;
+        } else if (r.cancelled) {
+          this.message = "已取消";
+        } else {
+          this.error = "AI 总结失败: " + r.error;
+        }
+      } catch (e) {
+        this.error = "AI 总结失败: " + String((e && e.message) || e);
+      } finally {
+        this.itemBusy = { ...this.itemBusy, [key]: false };
       }
     },
     fmtScore(s) {
@@ -403,8 +472,15 @@ export default {
       style="padding:7px 8px;margin-bottom:6px;background:#252526;border-radius:6px;cursor:pointer;"
       onmouseover="this.style.background='#2d2d30'" onmouseout="this.style.background='#252526'">
       <div style="color:#e6e6e6;line-height:1.35;">{{ i + 1 + (isSearchMode?0:offset-limit) }}. {{ it.title }}</div>
-      <div style="font-size:11px;color:#888;margin-top:3px;">
-        {{ fmtScore(it.score) }}分 · {{ it.comments }}评论 · {{ it.by }} · {{ it.time }}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;">
+        <div style="font-size:11px;color:#888;">
+          {{ fmtScore(it.score) }}分 · {{ it.comments }}评论 · {{ it.by }} · {{ it.time }}
+        </div>
+        <button @click.stop="summarizeItem(it)" :disabled="!!itemBusy[String(it.id)]"
+          title="让 AI 阅读原文与 HN 讨论并输出结构化总结"
+          style="flex-shrink:0;padding:2px 7px;background:#2d6a4f;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:11px;">
+          {{ itemBusy[String(it.id)] ? '处理中…' : 'AI 总结' }}
+        </button>
       </div>
     </div>
     <div v-if="hasMore" style="text-align:center;margin:8px 0;">
