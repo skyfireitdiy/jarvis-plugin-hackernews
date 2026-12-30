@@ -297,8 +297,8 @@ export default {
       // ===== 翻译（纯前端）=====
       // 是否显示译文（true=显示译文，false=显示原文）；与 localStorage 同步
       translateOn: false,
-      // 翻译源（google / mymemory）与目标语言
-      translateSource: "google",
+      // 翻译源（当前只有 SimplyTranslate(iciba) 一个）与目标语言
+      translateSource: "simplytranslate_iciba",
       translateSources: [],
       translateLang: "zh-CN",
       // 译文缓存：item id -> 译文（只在本组件内存里，跨列表刷新保留）
@@ -792,7 +792,7 @@ export default {
         this.translateOn = localStorage.getItem("jarvis_hn_translate_enabled") === "1";
         this.translateLang = localStorage.getItem("jarvis_hn_translate_lang") || "zh-CN";
         this.translateSource =
-          localStorage.getItem("jarvis_hn_translate_source") || "google";
+          localStorage.getItem("jarvis_hn_translate_source") || "simplytranslate_iciba";
       } catch (e) {
         /* ignore */
       }
@@ -800,7 +800,9 @@ export default {
       if (!T) return;
       this.translateSources = T.sourceList ? T.sourceList() : [];
       if (!this.translateSources.find((s) => s.id === this.translateSource)) {
-        this.translateSource = T.getSourceId ? T.getSourceId() : "google";
+        this.translateSource = T.getSourceId
+          ? T.getSourceId()
+          : "simplytranslate_iciba";
       }
       // 初始化完成后再翻译当前列表（若开关已开）
       if (this.translateOn) this.translateVisibleTitles();
@@ -813,16 +815,6 @@ export default {
           "jarvis_hn_translate_enabled",
           this.translateOn ? "1" : "0",
         );
-      } catch (e) {
-        /* ignore */
-      }
-      this.translateError = "";
-      if (this.translateOn) await this.translateVisibleTitles();
-    },
-    // 切换翻译源：保存并重译当前列表（缓存 key 含源，切源后自动重译）。
-    async onTranslateSourceChange() {
-      try {
-        localStorage.setItem("jarvis_hn_translate_source", this.translateSource);
       } catch (e) {
         /* ignore */
       }
@@ -859,14 +851,7 @@ export default {
           if (out[i] && out[i].trim()) next[it.id] = out[i];
         });
         this.titleTranslations = next;
-        // 若实际用的源与用户所选不同（主源被限流，自动降级），提示一下
-        if (out.sourceUsed && out.sourceUsed !== this.translateSource) {
-          const label = (this.translateSources.find((s) => s.id === out.sourceUsed) || {}).label
-            || out.sourceUsed;
-          this.translateError = `「${this.translateSourceLabel()}」不可用，已自动改用「${label}」`;
-        } else {
-          this.translateError = "";
-        }
+        this.translateError = "";
       } catch (e) {
         this.translateError = "标题翻译失败: " + String((e && e.message) || e);
       } finally {
@@ -874,13 +859,6 @@ export default {
         todo.forEach((it) => delete done[it.id]);
         this.titleTranslating = done;
       }
-    },
-    // 当前所选翻译源的显示名（用于降级提示文案）
-    translateSourceLabel() {
-      const s = (this.translateSources || []).find(
-        (x) => x.id === this.translateSource,
-      );
-      return (s && s.label) || this.translateSource || "";
     },
     // 列表里某条标题的「显示文本」：翻译开启且有译文时用译文，否则原文。
     displayTitle(it) {
@@ -954,11 +932,6 @@ export default {
                  background: translateOn ? '#0b5fff' : '#333', color: translateOn ? '#fff' : '#ddd'}">
         {{ translateOn ? '译文' : '原文' }}
       </button>
-      <select v-model="translateSource" @change="onTranslateSourceChange"
-        title="翻译源（可配置多个，切换后自动重译）"
-        style="padding:3px 6px;background:#1e1e1e;color:#ddd;border:1px solid #444;border-radius:4px;font-size:11px;">
-        <option v-for="s in translateSources" :key="s.id" :value="s.id">{{ s.label }}</option>
-      </select>
       <span v-if="translateOn" style="font-size:11px;color:#888;">标题已译</span>
     </div>
     <div v-if="translateError" style="font-size:11px;color:#f87171;margin-bottom:8px;">{{ translateError }}</div>

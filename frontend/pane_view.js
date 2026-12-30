@@ -737,7 +737,7 @@ const paneComponent = {
       // 是否显示译文（与 sidebar 共用 localStorage 开关）
       translateOn: false,
       // 翻译源 / 目标语言
-      translateSource: "google",
+      translateSource: "simplytranslate_iciba",
       translateSources: [],
       translateLang: "zh-CN",
       // 正文译文（整篇）：null 表示未翻译；'' 表示翻译中/失败回退
@@ -1086,7 +1086,7 @@ const paneComponent = {
         this.translateOn = localStorage.getItem("jarvis_hn_translate_enabled") === "1";
         this.translateLang = localStorage.getItem("jarvis_hn_translate_lang") || "zh-CN";
         this.translateSource =
-          localStorage.getItem("jarvis_hn_translate_source") || "google";
+          localStorage.getItem("jarvis_hn_translate_source") || "simplytranslate_iciba";
       } catch (e) {
         /* ignore */
       }
@@ -1094,7 +1094,9 @@ const paneComponent = {
       if (!T) return;
       this.translateSources = T.sourceList ? T.sourceList() : [];
       if (!this.translateSources.find((s) => s.id === this.translateSource)) {
-        this.translateSource = T.getSourceId ? T.getSourceId() : "google";
+        this.translateSource = T.getSourceId
+          ? T.getSourceId()
+          : "simplytranslate_iciba";
       }
       if (this.translateOn) this.translateCurrent();
     },
@@ -1112,33 +1114,11 @@ const paneComponent = {
       this.translateError = "";
       if (this.translateOn) await this.translateCurrent();
     },
-    // 切换翻译源：保存并重译当前内容。
-    async onTranslateSourceChange() {
-      try {
-        localStorage.setItem("jarvis_hn_translate_source", this.translateSource);
-      } catch (e) {
-        /* ignore */
-      }
-      this.translateError = "";
-      if (this.translateOn) await this.translateCurrent();
-    },
     // 翻译「当前 tab 的内容」：正文 tab 译正文，评论 tab 译评论。
     async translateCurrent() {
       if (!this.translateOn) return;
       if (this.tab === "comments") await this.translateComments();
       else await this.translateArticle();
-    },
-    // 若实际使用的翻译源与用户所选不同（主源被限流，自动降级），给出提示。
-    _noteSourceFallback(out) {
-      const used = out && out.sourceUsed;
-      if (!used || used === this.translateSource) {
-        this.translateError = "";
-        return;
-      }
-      const find = (id) =>
-        ((this.translateSources || []).find((s) => s.id === id) || {}).label || id;
-      this.translateError =
-        `「${find(this.translateSource)}」不可用，已自动改用「${find(used)}」`;
     },
     // 翻译正文（整篇 Markdown）：译文按 Markdown 渲染，保持结构。
     async translateArticle() {
@@ -1157,7 +1137,6 @@ const paneComponent = {
         if (out[0] && out[0].trim()) {
           this.translatedContent = out[0];
         }
-        this._noteSourceFallback(out);
       } catch (e) {
         this.translateError = "正文翻译失败: " + String((e && e.message) || e);
       } finally {
@@ -1203,7 +1182,6 @@ const paneComponent = {
           if (out[i] && out[i].trim()) next[c.id] = out[i];
         });
         this.commentTranslations = next;
-        this._noteSourceFallback(out);
       } catch (e) {
         this.translateError = "评论翻译失败: " + String((e && e.message) || e);
       } finally {
@@ -1298,10 +1276,6 @@ const paneComponent = {
             :title="translateOn ? '当前显示中文译文，点击切回英文原文' : '点击把当前内容翻译成中文（浏览器直连翻译 API）'">
             {{ translateOn ? '译文' : '原文' }}
           </button>
-          <select class="hn-translate-src" v-model="translateSource" @change="onTranslateSourceChange"
-            title="翻译源（可配置多个，切换后自动重译）">
-            <option v-for="s in translateSources" :key="s.id" :value="s.id">{{ s.label }}</option>
-          </select>
           <span v-if="translateOn && (contentTranslating || commentsTranslating)" class="hn-translate-loading">翻译中…</span>
         </span>
       </div>
@@ -1562,15 +1536,6 @@ const PANE_CSS = `
 .hn-translate-btn.active {
   background: #0b5fff;
   color: #fff;
-}
-.hn-translate-src {
-  padding: 2px 4px;
-  background: #1e1e1e;
-  color: #ddd;
-  border: 1px solid #444;
-  border-radius: 4px;
-  font-size: 11px;
-  max-width: 130px;
 }
 .hn-translate-loading {
   font-size: 11px;

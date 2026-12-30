@@ -11,158 +11,44 @@
 // translate.js，宿主已提供该静态文件端点）。这样无论谁先加载都能拿到。
 //
 // 设计要点：
-//   - 翻译源可配置（localStorage: jarvis_hn_translate_source），内置
-//     google / google_clients5 / simplytranslate_iciba / mymemory；
-//   - 自动降级：主源被限流（302 跳验证页 / 429 / 403）或译文异常时，
-//     按 FALLBACK_ORDER 自动换下一个源重试，并在结果 .sourceUsed 上标注实际源；
+//   - 翻译源：SimplyTranslate 的 iciba 引擎（无需 key、支持 CORS、无配额）；
+//     曾试过 Google gtx / clients5 与 MyMemory，但前者在浏览器里极易被限流
+//     （302 跳验证页 / 429），后者有每日配额且长文本会返回被截断的译文，
+//     故只保留 iciba 一个源，逻辑更简单；
 //   - 批量翻译：多条文本用唯一分隔符拼接后一次请求（分隔符实测不被翻译、可原样切回）；
 //   - 缓存：Map，key = 源 + 目标语言 + 原文，命中不发请求；
 //   - 失败容错：抛错由调用方决定（一般是回退原文并提示），不阻塞 UI；
-//   - 长文本分块：按字符上限切块（google 上限宽松，mymemory 250、iciba 1800）。
+//   - 长文本分块：按字符上限切块（iciba 实测 2000 可用、4000 直接失败，取 1800）。
 const SOURCE_KEY = "jarvis_hn_translate_source";
 const ENABLED_KEY = "jarvis_hn_translate_enabled";
 const LANG_KEY = "jarvis_hn_translate_lang";
-const DEFAULT_SOURCE = "google";
+const DEFAULT_SOURCE = "simplytranslate_iciba";
 const DEFAULT_LANG = "zh-CN";
-// 批量翻译时用于拼接多条文本的分隔符：实测 Google/MyMemory 都不会翻译它，
+// 批量翻译时用于拼接多条文本的分隔符：实测翻译源不会翻译它，
 // 且能原样切回（含空行、多段落文本也能正确还原）。
 const SEP = "\n__HNSEP__\n";
-// 单次请求的字符上限（保守值）：google 实测 20 万字符可用，这里留足余量；
-// mymemory 实测 300 字符以上会「成功但返回被截断的译文」（responseStatus 仍 200），
-// 这里压到 250 并配截断检测；iciba 实测 2000 可用、4000 直接失败。
-const MAX_CHARS = { google: 4000, mymemory: 250, iciba: 1800 };
+// 单次请求的字符上限（保守值）：iciba 实测 2000 可用、4000 直接失败。
+const MAX_CHARS = { iciba: 1800 };
+
+// 检测上游的「被限流/被拒」响应：302 跳验证页、429、403。
+// fetch 默认跟随跳转，此时 resp.ok 仍为 true 但 body 是 HTML，json() 会抛
+// SyntaxError——必须显式识别，才能给出可读的错误提示。
+function assertNotBlocked(resp, name) {
+  if (resp && resp.redirected) {
+    throw new Error(name + " 被限流（已跳转到验证页），请稍后重试");
+  }
+  if (resp && resp.status === 429) {
+    throw new Error(name + " 请求过于频繁（429），请稍后重试");
+  }
+  if (resp && resp.status === 403) {
+    throw new Error(name + " 拒绝访问（403），请稍后重试");
+  }
+}
 
 // ===== 翻译源实现 =====
 // 每个源：{ id, label, maxChars, translate(texts, targetLang) -> Promise<string[]> }
 // translate 接收「文本数组」，返回等长译文数组（顺序一一对应）。
-// 检测 Google 的「被限流」响应：gtx 端点在浏览器里被判定为异常流量时会
-// 302 跳到 google.com/sorry（验证码页），或直接 429。fetch 默认跟随跳转，
-// 此时 resp.ok 仍为 true 但 body 是 HTML，json() 会抛 SyntaxError——必须显式识别。
-function assertNotBlocked(resp, name) {
-  if (resp && resp.redirected) {
-    throw new Error(
-      name + " 被限流（已跳转到验证页），请稍后重试或切换翻译源",
-    );
-  }
-  if (resp && resp.status === 429) {
-    throw new Error(name + " 请求过于频繁（429），请稍后重试或切换翻译源");
-  }
-  if (resp && resp.status === 403) {
-    throw new Error(name + " 拒绝访问（403），请稍后重试或切换翻译源");
-  }
-}
-
 const SOURCES = {
-  // Google 翻译免费端点（gtx，无需 key，支持 CORS）。
-  // 返回 [[[译文, 原文, ...], ...], null, "en", ...]，拼接 d[0][i][0] 得全文。
-  google: {
-    id: "google",
-    label: "Google 翻译",
-    maxChars: MAX_CHARS.google,
-    async translate(texts, targetLang) {
-      const list = (texts || []).map((t) => String(t == null ? "" : t));
-      if (!list.length) return [];
-      const q = list.join(SEP);
-      const url =
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
-        encodeURIComponent(targetLang || DEFAULT_LANG) +
-        "&dt=t";
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: "q=" + encodeURIComponent(q),
-      });
-      assertNotBlocked(resp, "Google 翻译");
-      if (!resp.ok) throw new Error("Google 翻译请求失败: HTTP " + resp.status);
-      const data = await resp.json();
-      const segs = (data && data[0]) || [];
-      let out = "";
-      for (const s of segs) {
-        if (s && typeof s[0] === "string") out += s[0];
-      }
-      // 空译文当失败处理（上游可能返回空数组/空串，继续换源比返回空更好）
-      if (q.trim() && !out.trim()) throw new Error("Google 翻译返回空译文");
-      return splitBySep(out, list.length);
-    },
-  },
-  // Google 翻译的另一个端点（clients5，Edge 浏览器翻译用的那个）。
-  // 与 gtx 同域但走不同配额通道：gtx 被限流时 clients5 往往仍可用。
-  // 返回 {sentences:[{trans, orig}], src}，拼 sentences[].trans 得全文。
-  google_clients5: {
-    id: "google_clients5",
-    label: "Google 翻译（clients5 备用）",
-    maxChars: MAX_CHARS.google,
-    async translate(texts, targetLang) {
-      const list = (texts || []).map((t) => String(t == null ? "" : t));
-      if (!list.length) return [];
-      const q = list.join(SEP);
-      const url =
-        "https://translate.googleapis.com/translate_a/single?client=clients5&sl=auto&tl=" +
-        encodeURIComponent(targetLang || DEFAULT_LANG) +
-        "&dt=t&dj=1";
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: "q=" + encodeURIComponent(q),
-      });
-      assertNotBlocked(resp, "Google 翻译(clients5)");
-      if (!resp.ok) {
-        throw new Error("Google 翻译(clients5)请求失败: HTTP " + resp.status);
-      }
-      const data = await resp.json();
-      const segs = (data && data.sentences) || [];
-      let out = "";
-      for (const s of segs) {
-        if (s && typeof s.trans === "string") out += s.trans;
-      }
-      if (q.trim() && !out.trim()) {
-        throw new Error("Google 翻译(clients5)返回空译文");
-      }
-      return splitBySep(out, list.length);
-    },
-  },
-  // MyMemory 免费端点（无需 key，支持 CORS，有配额）。
-  // 返回 {responseData:{translatedText}, responseStatus, quotaFinished}。
-  mymemory: {
-    id: "mymemory",
-    label: "MyMemory（免费，有配额）",
-    maxChars: MAX_CHARS.mymemory,
-    async translate(texts, targetLang) {
-      const list = (texts || []).map((t) => String(t == null ? "" : t));
-      if (!list.length) return [];
-      const q = list.join(SEP);
-      const langpair = "en|" + (targetLang || DEFAULT_LANG);
-      const url =
-        "https://api.mymemory.translated.net/get?q=" +
-        encodeURIComponent(q) +
-        "&langpair=" +
-        encodeURIComponent(langpair);
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error("MyMemory 请求失败: HTTP " + resp.status);
-      const data = await resp.json();
-      if (data && data.quotaFinished) {
-        throw new Error("MyMemory 今日配额已用完，请切换翻译源");
-      }
-      const status = Number(data && data.responseStatus) || 0;
-      if (status && status !== 200) {
-        throw new Error(
-          "MyMemory 返回错误: " + ((data && data.responseDetails) || status),
-        );
-      }
-      const out = String(
-        (data && data.responseData && data.responseData.translatedText) || "",
-      );
-      // 截断检测：MyMemory 在请求过长时会「成功」返回一段被截断的译文
-      // （responseStatus 仍为 200，译文只有十几个字符），必须识别出来当失败处理，
-      // 否则会把残缺译文写进缓存、污染后续所有查询。
-      // 判据：译文长度相对原文过短（中英互译长度比通常 > 0.15），且原文不短。
-      const qLen = q.length;
-      if (qLen >= 120 && out.length > 0 && out.length < qLen * 0.15) {
-        throw new Error("MyMemory 译文被截断（请求过长），请切换翻译源");
-      }
-      return splitBySep(out, list.length);
-    },
-  },
   // SimplyTranslate 的 iciba 引擎（无需 key，支持 CORS，无配额）。
   // 返回 {translated_text, source_language}；实测 2000 字符可用、4000 会失败。
   // 局限：词典式翻译，个别短语可能不译（原样返回）。
@@ -296,59 +182,19 @@ function chunkText(text, maxChars) {
   return chunks;
 }
 
-// 翻译源降级顺序：主源被限流（302/429/403）时按此顺序自动换下一个。
-// 顺序按「稳定度」排：clients5 端点（Edge 浏览器翻译用）限流阈值更宽松，
-// gtx 在浏览器里更容易被判为异常流量；MyMemory 有每日配额且长文本会截断，
-// 放最后兜底；iciba 无配额但词典式翻译质量一般，排在 mymemory 之前。
-const FALLBACK_ORDER = [
-  "google_clients5",
-  "google",
-  "simplytranslate_iciba",
-  "mymemory",
-];
-
-// 判断错误是否属于「限流/被拒/译文异常」，这类错误值得换源重试；
-// 网络错误、解析错误等也同样可以换源重试（换源成本低）。
-function isRetryableError(e) {
-  const msg = String((e && e.message) || e || "");
-  return /限流|429|403|请求失败|HTTP|拒绝访问|配额|截断|空译文|Failed to fetch|NetworkError|Unexpected token|JSON/i.test(
-    msg,
-  );
-}
-
 // ===== 对外 API =====
 // 翻译「多条文本」：返回等长译文数组；带缓存（命中不发请求）。
 // 分块策略：把未命中的文本按 maxChars 拼批，每批一次请求；
 // 单条超过 maxChars 的文本先切块翻译再拼回。
-// 降级：主源失败（限流/配额）时自动按 FALLBACK_ORDER 换源重试，
-// 并在返回结果的 .sourceUsed 上标注实际使用的源（供 UI 提示）。
 async function translateTexts(texts, opts) {
   const list = (texts || []).map((t) => String(t == null ? "" : t));
   const o = opts || {};
   const requestedId = o.source || getSourceId();
+  const sourceId = SOURCES[requestedId] ? requestedId : DEFAULT_SOURCE;
   const lang = o.lang || getTargetLang();
-  // 候选源顺序：用户选的源优先，其后按 FALLBACK_ORDER 补齐（去重）
-  const candidates = [];
-  const pushCand = (id) => {
-    if (id && SOURCES[id] && !candidates.includes(id)) candidates.push(id);
-  };
-  pushCand(requestedId);
-  FALLBACK_ORDER.forEach(pushCand);
-  Object.keys(SOURCES).forEach(pushCand);
-
-  let lastErr = null;
-  for (const sourceId of candidates) {
-    try {
-      const out = await translateWithSource(list, sourceId, lang, o);
-      out.sourceUsed = sourceId;
-      return out;
-    } catch (e) {
-      lastErr = e;
-      // 只在「值得换源」的错误上继续尝试下一个源
-      if (!isRetryableError(e)) throw e;
-    }
-  }
-  throw lastErr || new Error("翻译失败：没有可用的翻译源");
+  const out = await translateWithSource(list, sourceId, lang, o);
+  out.sourceUsed = sourceId;
+  return out;
 }
 
 // 用指定源翻译（内部实现：缓存 + 分块 + 批量）。
@@ -410,9 +256,8 @@ async function translateWithSource(list, sourceId, lang, o) {
     try {
       out = await source.translate(texts, lang);
     } catch (e) {
-      // 限流/配额类错误：无论批多大都向上抛，让上层换源重试（换源能救回来）；
-      // 其它错误：单条批抛错（错误要能冒到 UI），多条批留空（避免一条坏文本拖垮整页）
-      if (isRetryableError(e) || batch.length === 1) throw e;
+      // 单条批抛错（错误要能冒到 UI）；多条批留空（避免一条坏文本拖垮整页）
+      if (batch.length === 1) throw e;
       out = new Array(batch.length).fill("");
     }
     for (let i = 0; i < batch.length; i++) {
