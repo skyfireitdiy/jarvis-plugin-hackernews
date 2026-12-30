@@ -10,6 +10,56 @@
 // 认证：所有读写经宿主 window.__jarvisFetch，通过插件功能代理端点
 //       /api/plugins/{node}/function-call 调用插件私有功能层（plugin/api.py）。
 const PLUGIN = "hackernews";
+// ===== 翻译模块接入（纯前端）=====
+// 翻译逻辑在 frontend/translate.js（挂 window.__hackernewsTranslate）。
+// 宿主用 Blob URL + import() 加载插件 JS，Blob module 不能解析相对路径 import，
+// 所以这里不 import，而是「确保 window 上有单例」：没有就 fetch 同源静态文件
+// （/api/plugins/{node}/hackernews/frontend/translate.js）并 eval 安装。
+// 说明：本文件顶层是同步代码，无法 await；因此用 ensureTranslate() 惰性加载，
+// 首次需要翻译时再取（此时 window 上通常已由 pane_view.js 或本文件挂好）。
+let translateLoading = null;
+function ensureTranslate() {
+  if (typeof window !== "undefined" && window.__hackernewsTranslate) {
+    return Promise.resolve(window.__hackernewsTranslate);
+  }
+  if (translateLoading) return translateLoading;
+  translateLoading = (async () => {
+    try {
+      const authedFetch =
+        (typeof window !== "undefined" && window.__jarvisFetch) || fetch;
+      const url = `${gatewayBase()}/api/plugins/${encodeURIComponent(
+        "master",
+      )}/hackernews/frontend/translate.js`;
+      const resp = await authedFetch(url);
+      if (!resp || !resp.ok) return null;
+      const result = await resp.json();
+      const source =
+        (result && result.data && result.data.content) ||
+        (result && result.content) ||
+        "";
+      if (!source) return null;
+      // 用 Blob module 加载：translate.js 是 ES module（含 export default）
+      const blob = new Blob([source], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        const mod = await import(/* @vite-ignore */ blobUrl);
+        if (mod && mod.default) {
+          window.__hackernewsTranslate = mod.default;
+          return mod.default;
+        }
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      return (typeof window !== "undefined" && window.__hackernewsTranslate) || null;
+    } catch (e) {
+      console.warn("[hackernews] 加载翻译模块失败:", e);
+      return null;
+    } finally {
+      translateLoading = null;
+    }
+  })();
+  return translateLoading;
+}
 // 轮询间隔（毫秒）——仅用于「总结」后不自动刷新，这里不做轮询。
 // 分类标签
 const TABS = [
@@ -244,6 +294,19 @@ export default {
       listSummaryBusy: false,
       // 单条 AI 总结进行中的条目（按 item id 记录，避免重复点击）
       itemBusy: {},
+      // ===== 翻译（纯前端）=====
+      // 是否显示译文（true=显示译文，false=显示原文）；与 localStorage 同步
+      translateOn: false,
+      // 翻译源（google / mymemory）与目标语言
+      translateSource: "google",
+      translateSources: [],
+      translateLang: "zh-CN",
+      // 译文缓存：item id -> 译文（只在本组件内存里，跨列表刷新保留）
+      titleTranslations: {},
+      // 正在翻译的条目 id 集合（对象当 set 用）
+      titleTranslating: {},
+      // 翻译失败提示（列表顶部显示一次）
+      translateError: "",
     };
   },
   computed: {
@@ -264,6 +327,7 @@ export default {
   },
   mounted() {
     this.loadNodes();
+    this.initTranslate();
     this.refresh();
   },
   methods: {
@@ -357,6 +421,8 @@ export default {
       } finally {
         this.loading = false;
       }
+      // 列表更新后（含分页加载 / 搜索 / 切分类）：若翻译开关开着，补译新出现的标题
+      if (this.translateOn) this.translateVisibleTitles();
     },
     doSearch() {
       if (!this.searchQuery.trim()) {
@@ -719,6 +785,100 @@ export default {
     fmtScore(s) {
       return s == null ? "-" : String(s);
     },
+    // ===== 翻译（纯前端）=====
+    // 初始化：读 localStorage 里的开关/翻译源/语言，并确保翻译模块已加载。
+    async initTranslate() {
+      try {
+        this.translateOn = localStorage.getItem("jarvis_hn_translate_enabled") === "1";
+        this.translateLang = localStorage.getItem("jarvis_hn_translate_lang") || "zh-CN";
+        this.translateSource =
+          localStorage.getItem("jarvis_hn_translate_source") || "google";
+      } catch (e) {
+        /* ignore */
+      }
+      const T = await ensureTranslate();
+      if (!T) return;
+      this.translateSources = T.sourceList ? T.sourceList() : [];
+      if (!this.translateSources.find((s) => s.id === this.translateSource)) {
+        this.translateSource = T.getSourceId ? T.getSourceId() : "google";
+      }
+      // 初始化完成后再翻译当前列表（若开关已开）
+      if (this.translateOn) this.translateVisibleTitles();
+    },
+    // 切换「显示译文 / 显示原文」：立即生效（译文已缓存则无需再请求）。
+    async toggleTranslate() {
+      this.translateOn = !this.translateOn;
+      try {
+        localStorage.setItem(
+          "jarvis_hn_translate_enabled",
+          this.translateOn ? "1" : "0",
+        );
+      } catch (e) {
+        /* ignore */
+      }
+      this.translateError = "";
+      if (this.translateOn) await this.translateVisibleTitles();
+    },
+    // 切换翻译源：保存并重译当前列表（缓存 key 含源，切源后自动重译）。
+    async onTranslateSourceChange() {
+      try {
+        localStorage.setItem("jarvis_hn_translate_source", this.translateSource);
+      } catch (e) {
+        /* ignore */
+      }
+      this.translateError = "";
+      if (this.translateOn) await this.translateVisibleTitles();
+    },
+    // 翻译当前列表里「还没有译文」的标题（批量一次请求）。
+    async translateVisibleTitles() {
+      const T = await ensureTranslate();
+      if (!T) {
+        this.translateError = "翻译模块加载失败";
+        return;
+      }
+      const items = this.items || [];
+      const todo = items.filter(
+        (it) =>
+          it &&
+          it.id != null &&
+          it.title &&
+          !this.titleTranslations[it.id] &&
+          !this.titleTranslating[it.id],
+      );
+      if (!todo.length) return;
+      const busy = { ...this.titleTranslating };
+      todo.forEach((it) => (busy[it.id] = true));
+      this.titleTranslating = busy;
+      try {
+        const out = await T.translateTexts(
+          todo.map((it) => it.title),
+          { source: this.translateSource, lang: this.translateLang },
+        );
+        const next = { ...this.titleTranslations };
+        todo.forEach((it, i) => {
+          if (out[i] && out[i].trim()) next[it.id] = out[i];
+        });
+        this.titleTranslations = next;
+      } catch (e) {
+        this.translateError = "标题翻译失败: " + String((e && e.message) || e);
+      } finally {
+        const done = { ...this.titleTranslating };
+        todo.forEach((it) => delete done[it.id]);
+        this.titleTranslating = done;
+      }
+    },
+    // 列表里某条标题的「显示文本」：翻译开启且有译文时用译文，否则原文。
+    displayTitle(it) {
+      if (!it) return "";
+      if (this.translateOn && this.titleTranslations[it.id]) {
+        return this.titleTranslations[it.id];
+      }
+      return it.title || "";
+    },
+    // 列表里某条是否正在翻译（用于显示小提示）
+    isTitleTranslating(it) {
+      return !!(it && this.titleTranslating[it.id]);
+    },
   },
   template: `
   <div style="padding:12px;font-size:13px;color:#ddd;overflow:auto;height:100%;box-sizing:border-box;">
@@ -771,6 +931,23 @@ export default {
       </select>
     </div>
 
+    <!-- 翻译（纯前端：浏览器直连翻译 API） -->
+    <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;padding:8px;background:#252526;border-radius:6px;">
+      <button @click="toggleTranslate"
+        :title="translateOn ? '当前显示中文译文，点击切回英文原文' : '点击把标题翻译成中文（浏览器直连翻译 API）'"
+        :style="{padding:'3px 8px',border:'none',borderRadius:'4px',cursor:'pointer',fontSize:'11px',
+                 background: translateOn ? '#0b5fff' : '#333', color: translateOn ? '#fff' : '#ddd'}">
+        {{ translateOn ? '译文' : '原文' }}
+      </button>
+      <select v-model="translateSource" @change="onTranslateSourceChange"
+        title="翻译源（可配置多个，切换后自动重译）"
+        style="padding:3px 6px;background:#1e1e1e;color:#ddd;border:1px solid #444;border-radius:4px;font-size:11px;">
+        <option v-for="s in translateSources" :key="s.id" :value="s.id">{{ s.label }}</option>
+      </select>
+      <span v-if="translateOn" style="font-size:11px;color:#888;">标题已译</span>
+    </div>
+    <div v-if="translateError" style="font-size:11px;color:#f87171;margin-bottom:8px;">{{ translateError }}</div>
+
     <!-- 总结按钮 -->
     <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;padding:8px;background:#252526;border-radius:6px;">
       <span style="font-size:11px;color:#888;">AI 总结：</span>
@@ -801,7 +978,7 @@ export default {
     <div v-for="(it, i) in items" :key="it.id" @click="openItem(it)"
       style="padding:7px 8px;margin-bottom:6px;background:#252526;border-radius:6px;cursor:pointer;"
       onmouseover="this.style.background='#2d2d30'" onmouseout="this.style.background='#252526'">
-      <div style="color:#e6e6e6;line-height:1.35;">{{ i + 1 + (isSearchMode?0:offset-limit) }}. {{ it.title }}</div>
+      <div style="color:#e6e6e6;line-height:1.35;">{{ i + 1 + (isSearchMode?0:offset-limit) }}. {{ displayTitle(it) }}<span v-if="isTitleTranslating(it)" style="font-size:11px;color:#888;"> …</span></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px;">
         <div style="font-size:11px;color:#888;">
           {{ fmtScore(it.score) }}分 · {{ it.comments }}评论 · {{ it.by }} · {{ it.time }}

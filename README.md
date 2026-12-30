@@ -61,7 +61,26 @@ cd ~/.jarvis/plugins/hackernews && uv tool install -e . --force
   （`window.__jarvisOpenPane`，已存在则复用激活，否则分割出新 pane，不覆盖当前内容）；
 - pane 工具条：打开原文 / HN 讨论、重新抓取、复制文字、复制链接、导出图片、导出 PDF、
   **AI 分析**（把条目信息 + 正文与评论裁剪后交给 Agent，默认打开极速模式）；
-- **AI 总结**：一键「今日 / 本周 / 本月」，抓取时间窗口内的高分文章并自动创建 Agent 提炼关键信息。
+- **AI 总结**：一键「今日 / 本周 / 本月」，抓取时间窗口内的高分文章并自动创建 Agent 提炼关键信息；
+- **翻译（纯前端）**：侧边栏列表标题、pane 正文、评论均可一键译成中文，随时切回原文；
+  可切换翻译源（Google / MyMemory）。
+
+### 翻译（纯前端实现）
+
+翻译逻辑全部在 `frontend/translate.js` 内，由浏览器直连第三方翻译 API，
+**不经过插件后端**（`plugin/api.py` 未改动、未新增 `PUBLIC_FUNCTIONS`）：
+
+- 入口：侧边栏与 pane 工具条上的「译文 / 原文」开关 + 翻译源下拉；
+- 覆盖范围：列表标题、正文（整篇 Markdown，译文仍按 Markdown 渲染）、当前可见评论（分页内）；
+- 批量：多条文本用分隔符拼成一次请求，再拆回；超长文本按 `maxChars` 自动切块后拼回；
+- 缓存：按 `翻译源 + 目标语言 + 原文` 缓存译文（上限 2000 条），重复查看不再请求；
+- 导出/复制跟随当前显示内容（开译文则导出译文）；
+- 翻译源：
+  - `google`（默认）：`translate.googleapis.com` gtx 端点，单次上限 4000 字符，无配额；
+  - `mymemory`：`api.mymemory.translated.net`，单次上限约 450 字符，有每日配额，超限会提示切换源；
+- 偏好（开关 / 翻译源 / 目标语言）存 localStorage：`jarvis_hn_translate_enabled` /
+  `jarvis_hn_translate_source` / `jarvis_hn_translate_lang`；
+- 失败时回退显示原文并在工具条提示错误，不影响正常浏览。
 
 前端通过 gateway 的 `/api/plugins/{node}/function-call` 调用 `plugin/api.py` 中
 `PUBLIC_FUNCTIONS` 白名单内的 `ui_list` / `ui_item` / `ui_search` / `digest` / `fetch_markdown`，

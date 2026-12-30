@@ -32,6 +32,54 @@ const STATE_KEY = "__hackernewsArticle";
 // 评论分页步长（一次渲染多少条，点「显示更多评论」再追加）
 const COMMENT_PAGE = 60;
 
+// ===== 翻译模块接入（纯前端）=====
+// 翻译逻辑在 frontend/translate.js（挂 window.__hackernewsTranslate）。
+// 宿主用 Blob URL + import() 加载插件 JS，Blob module 不能解析相对路径 import，
+// 所以这里不 import，而是「确保 window 上有单例」：没有就 fetch 同源静态文件
+// （/api/plugins/{node}/hackernews/frontend/translate.js）并 import() 安装。
+let translateLoading = null;
+function ensureTranslate() {
+  if (typeof window !== "undefined" && window.__hackernewsTranslate) {
+    return Promise.resolve(window.__hackernewsTranslate);
+  }
+  if (translateLoading) return translateLoading;
+  translateLoading = (async () => {
+    try {
+      const authedFetch =
+        (typeof window !== "undefined" && window.__jarvisFetch) || fetch;
+      const url = `${gatewayBase()}/api/plugins/${encodeURIComponent(
+        "master",
+      )}/hackernews/frontend/translate.js`;
+      const resp = await authedFetch(url);
+      if (!resp || !resp.ok) return null;
+      const result = await resp.json();
+      const source =
+        (result && result.data && result.data.content) ||
+        (result && result.content) ||
+        "";
+      if (!source) return null;
+      const blob = new Blob([source], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        const mod = await import(/* @vite-ignore */ blobUrl);
+        if (mod && mod.default) {
+          window.__hackernewsTranslate = mod.default;
+          return mod.default;
+        }
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      return (typeof window !== "undefined" && window.__hackernewsTranslate) || null;
+    } catch (e) {
+      console.warn("[hackernews] 加载翻译模块失败:", e);
+      return null;
+    } finally {
+      translateLoading = null;
+    }
+  })();
+  return translateLoading;
+}
+
 // ===== 网关访问（与 sidebar_view.js 保持一致，插件前端不共享模块）=====
 function parseGatewayAddress(address) {
   address = (address || "").trim();
@@ -685,6 +733,21 @@ const paneComponent = {
       commentLimit: COMMENT_PAGE,
       // AI 分析：正在打开创建 Agent 弹窗（防重复点击）
       aiBusy: false,
+      // ===== 翻译（纯前端）=====
+      // 是否显示译文（与 sidebar 共用 localStorage 开关）
+      translateOn: false,
+      // 翻译源 / 目标语言
+      translateSource: "google",
+      translateSources: [],
+      translateLang: "zh-CN",
+      // 正文译文（整篇）：null 表示未翻译；'' 表示翻译中/失败回退
+      translatedContent: "",
+      contentTranslating: false,
+      // 评论译文：comment id -> 译文
+      commentTranslations: {},
+      commentsTranslating: false,
+      // 翻译失败提示
+      translateError: "",
     };
   },
   computed: {
@@ -692,29 +755,47 @@ const paneComponent = {
       return !!(this.state && String(this.state.content || "").trim());
     },
     // 正文 HTML：优先用宿主 marked 管线；宿主缺失时返回空串（模板降级为纯文本）
+    // 翻译开启且有译文时，渲染译文（保持 Markdown 结构）。
     html() {
       if (!this.hasContent) return "";
+      const src = this.displayContent;
       const render =
         typeof window !== "undefined" && window.__jarvisRenderMarkdown;
       if (typeof render === "function") {
         try {
-          return render(this.state.content) || "";
+          return render(src) || "";
         } catch (e) {
           console.warn("[hackernews] 渲染 Markdown 失败，降级为纯文本:", e);
         }
       }
       return "";
     },
+    // 当前显示的正文文本：翻译开启且有译文时用译文，否则原文。
+    displayContent() {
+      if (this.translateOn && this.translatedContent) {
+        return this.translatedContent;
+      }
+      return String((this.state && this.state.content) || "");
+    },
     comments() {
       const list = Array.isArray(this.state && this.state.comments)
         ? this.state.comments
         : [];
       // 兜底：评论正文可能仍带 HTML 实体（旧状态 / 其它入口写入），渲染前统一解码
-      return list.map((c) =>
-        c && typeof c.text === "string" && c.text.includes("&")
-          ? { ...c, text: decodeEntities(c.text) }
-          : c,
-      );
+      // 翻译开启且有译文时，text 用译文（原文保留在 rawText 供切换/复制原文）。
+      return list.map((c) => {
+        const base =
+          c && typeof c.text === "string" && c.text.includes("&")
+            ? { ...c, text: decodeEntities(c.text) }
+            : c;
+        if (!base) return base;
+        const tr =
+          this.translateOn && base.id != null
+            ? this.commentTranslations[base.id]
+            : "";
+        if (tr) return { ...base, rawText: base.text, text: tr };
+        return base;
+      });
     },
     // 当前可见的评论（分页展示，避免一次渲染上百条）
     visibleComments() {
@@ -746,6 +827,15 @@ const paneComponent = {
   mounted() {
     this._onArticle = (ev) => {
       const detail = (ev && ev.detail) || readState();
+      // 新条目（hnUrl 变化）时清空译文缓存：正文译文是整篇的，评论译文按 id 存，
+      // 换条目后不能沿用（否则会显示上一条目的译文）。
+      const prevHnUrl = String((this.state && this.state.hnUrl) || "");
+      const nextHnUrl = String(detail && detail.hnUrl || "");
+      if (prevHnUrl && nextHnUrl && prevHnUrl !== nextHnUrl) {
+        this.translatedContent = "";
+        this.commentTranslations = {};
+        this.translateError = "";
+      }
       this.state = { ...detail };
       // 状态里带期望 tab 时同步；仅当状态里的 tab 发生变化时才跟随
       // （避免用户手动切 tab 后被同值事件覆盖）
@@ -760,12 +850,16 @@ const paneComponent = {
       // 否则后续同值事件会被误判为「tab 变化」而覆盖用户手动切换。
       if (wantTab) this._lastStateTab = wantTab;
       if (this.tab === "article") this.$nextTick(() => this.renderDiagrams());
+      // 新状态到达（正文/评论更新）后，若翻译开关开着则补译
+      if (this.translateOn) this.translateCurrent();
     };
     this._lastStateTab =
       this.state && this.state.tab === "comments" ? "comments" : "article";
     window.addEventListener(EVENT_NAME, this._onArticle);
     // 首次挂载：若已有内容（例如 pane 被重新打开），补渲染图表
     this.$nextTick(() => this.renderDiagrams());
+    // 翻译：读开关/源/语言，并（若开关已开）翻译当前内容
+    this.initTranslate();
   },
   beforeUnmount() {
     if (this._onArticle) window.removeEventListener(EVENT_NAME, this._onArticle);
@@ -787,6 +881,8 @@ const paneComponent = {
     },
     showMoreComments() {
       this.commentLimit += COMMENT_PAGE;
+      // 新显示的评论：若翻译开关开着则补译
+      if (this.translateOn) this.translateComments();
     },
     switchTab(key) {
       if (this.tab === key) return;
@@ -799,6 +895,8 @@ const paneComponent = {
         this._lastStateTab = key;
       }
       if (key === "article") this.$nextTick(() => this.renderDiagrams());
+      // 切到评论 tab 时，若翻译开关开着则补译可见评论
+      if (this.translateOn) this.translateCurrent();
     },
     // 写入剪贴板：优先 Clipboard API，非安全上下文回退 textarea + execCommand
     async writeClipboard(text) {
@@ -823,7 +921,8 @@ const paneComponent = {
       }
     },
     async copyText() {
-      const text = String((this.state && this.state.content) || "");
+      // 复制「当前显示的内容」：翻译开启且有译文时复制译文
+      const text = String(this.displayContent || "");
       if (!text.trim()) {
         showToast("没有可复制的文字", "error");
         return;
@@ -896,6 +995,18 @@ const paneComponent = {
       if (!(await this.writeClipboard(target))) return;
       showToast("已复制链接", "success");
     },
+    // 导出用状态：把「当前显示的内容」（译文/原文）与评论译文合并成导出状态。
+    // 导出跟随当前显示：翻译开启时导出译文，关闭时导出原文。
+    exportState() {
+      const st = this.state || {};
+      const content = this.displayContent;
+      const comments = (this.comments || []).map((c) => ({
+        ...c,
+        // 导出用 text 即「当前显示文本」（翻译开启时已是译文）
+        text: c.text,
+      }));
+      return { ...st, content, comments };
+    },
     // 导出为图片（正文 + 评论合成 PNG，优先复制到剪贴板）
     async exportImage() {
       if (!this.hasContent && !this.comments.length) {
@@ -903,7 +1014,7 @@ const paneComponent = {
         return;
       }
       showToast("正在生成图片…", "success");
-      const r = await exportPaneImage(this.state);
+      const r = await exportPaneImage(this.exportState());
       if (!r || !r.ok) {
         showToast((r && r.error) || "导出失败", "error");
         return;
@@ -922,7 +1033,7 @@ const paneComponent = {
         showToast("没有可导出的内容", "error");
         return;
       }
-      const r = await exportPanePdf(this.state);
+      const r = await exportPanePdf(this.exportState());
       if (!r || !r.ok) {
         showToast((r && r.error) || "导出 PDF 失败", "error");
         return;
@@ -967,6 +1078,123 @@ const paneComponent = {
     closePane() {
       const r = window.__hackernewsCloseArticlePane();
       if (r && r.success === false) showToast(r.error || "关闭失败", "error");
+    },
+    // ===== 翻译（纯前端）=====
+    // 初始化：读 localStorage 里的开关/翻译源/语言，并确保翻译模块已加载。
+    async initTranslate() {
+      try {
+        this.translateOn = localStorage.getItem("jarvis_hn_translate_enabled") === "1";
+        this.translateLang = localStorage.getItem("jarvis_hn_translate_lang") || "zh-CN";
+        this.translateSource =
+          localStorage.getItem("jarvis_hn_translate_source") || "google";
+      } catch (e) {
+        /* ignore */
+      }
+      const T = await ensureTranslate();
+      if (!T) return;
+      this.translateSources = T.sourceList ? T.sourceList() : [];
+      if (!this.translateSources.find((s) => s.id === this.translateSource)) {
+        this.translateSource = T.getSourceId ? T.getSourceId() : "google";
+      }
+      if (this.translateOn) this.translateCurrent();
+    },
+    // 切换「译文 / 原文」：立即生效（已缓存的不再请求）。
+    async toggleTranslate() {
+      this.translateOn = !this.translateOn;
+      try {
+        localStorage.setItem(
+          "jarvis_hn_translate_enabled",
+          this.translateOn ? "1" : "0",
+        );
+      } catch (e) {
+        /* ignore */
+      }
+      this.translateError = "";
+      if (this.translateOn) await this.translateCurrent();
+    },
+    // 切换翻译源：保存并重译当前内容。
+    async onTranslateSourceChange() {
+      try {
+        localStorage.setItem("jarvis_hn_translate_source", this.translateSource);
+      } catch (e) {
+        /* ignore */
+      }
+      this.translateError = "";
+      if (this.translateOn) await this.translateCurrent();
+    },
+    // 翻译「当前 tab 的内容」：正文 tab 译正文，评论 tab 译评论。
+    async translateCurrent() {
+      if (!this.translateOn) return;
+      if (this.tab === "comments") await this.translateComments();
+      else await this.translateArticle();
+    },
+    // 翻译正文（整篇 Markdown）：译文按 Markdown 渲染，保持结构。
+    async translateArticle() {
+      const content = String((this.state && this.state.content) || "");
+      if (!content.trim() || this.contentTranslating) return;
+      if (this.translatedContent) return; // 已有译文
+      const T = await ensureTranslate();
+      if (!T) return;
+      this.contentTranslating = true;
+      this.translateError = "";
+      try {
+        const out = await T.translateTexts([content], {
+          source: this.translateSource,
+          lang: this.translateLang,
+        });
+        if (out[0] && out[0].trim()) {
+          this.translatedContent = out[0];
+        }
+      } catch (e) {
+        this.translateError = "正文翻译失败: " + String((e && e.message) || e);
+      } finally {
+        this.contentTranslating = false;
+        this.$nextTick(() => this.renderDiagrams());
+      }
+    },
+    // 翻译评论（只译当前可见的、还没译文的评论；批量一次请求）。
+    async translateComments() {
+      const list = this.state && Array.isArray(this.state.comments) ? this.state.comments : [];
+      if (!list.length || this.commentsTranslating) return;
+      const T = await ensureTranslate();
+      if (!T) return;
+      // 只译「当前可见」的评论（分页内），避免一次请求太多。
+      // 注意：必须从原始 list 取原文（visibleComments 的 text 可能已是译文，会造成译文再翻译）。
+      const visibleIds = new Set(
+        (this.visibleComments || list.slice(0, this.commentLimit))
+          .filter((c) => c && c.id != null)
+          .map((c) => c.id),
+      );
+      const todo = list.filter(
+        (c) =>
+          c &&
+          c.id != null &&
+          visibleIds.has(c.id) &&
+          String(c.text || "").trim() &&
+          !this.commentTranslations[c.id],
+      );
+      if (!todo.length) return;
+      this.commentsTranslating = true;
+      this.translateError = "";
+      try {
+        const texts = todo.map((c) => {
+          const t = String(c.text || "");
+          return t.includes("&") ? decodeEntities(t) : t;
+        });
+        const out = await T.translateTexts(texts, {
+          source: this.translateSource,
+          lang: this.translateLang,
+        });
+        const next = { ...this.commentTranslations };
+        todo.forEach((c, i) => {
+          if (out[i] && out[i].trim()) next[c.id] = out[i];
+        });
+        this.commentTranslations = next;
+      } catch (e) {
+        this.translateError = "评论翻译失败: " + String((e && e.message) || e);
+      } finally {
+        this.commentsTranslating = false;
+      }
     },
   },
   template: `
@@ -1051,7 +1279,19 @@ const paneComponent = {
           <span v-if="state.commentsLoading" class="hn-tab-loading">…</span>
           <span v-else-if="state.commentsError" class="hn-tab-error" title="评论加载失败">!</span>
         </button>
+        <span class="hn-translate-bar">
+          <button class="hn-translate-btn" :class="{active: translateOn}" @click="toggleTranslate"
+            :title="translateOn ? '当前显示中文译文，点击切回英文原文' : '点击把当前内容翻译成中文（浏览器直连翻译 API）'">
+            {{ translateOn ? '译文' : '原文' }}
+          </button>
+          <select class="hn-translate-src" v-model="translateSource" @change="onTranslateSourceChange"
+            title="翻译源（可配置多个，切换后自动重译）">
+            <option v-for="s in translateSources" :key="s.id" :value="s.id">{{ s.label }}</option>
+          </select>
+          <span v-if="translateOn && (contentTranslating || commentsTranslating)" class="hn-translate-loading">翻译中…</span>
+        </span>
       </div>
+      <div v-if="translateError" class="hn-article-error">{{ translateError }}</div>
       <div class="hn-article-body">
         <template v-if="tab==='article'">
           <div v-if="state.loading" class="hn-article-hint">
@@ -1288,6 +1528,39 @@ const PANE_CSS = `
   color: #ccc;
   white-space: pre-wrap;
   margin-top: 2px;
+}
+.hn-translate-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+.hn-translate-btn {
+  padding: 2px 8px;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11px;
+  background: #333;
+  color: #ddd;
+}
+.hn-translate-btn.active {
+  background: #0b5fff;
+  color: #fff;
+}
+.hn-translate-src {
+  padding: 2px 4px;
+  background: #1e1e1e;
+  color: #ddd;
+  border: 1px solid #444;
+  border-radius: 4px;
+  font-size: 11px;
+  max-width: 130px;
+}
+.hn-translate-loading {
+  font-size: 11px;
+  color: #8ba3b8;
 }
 `;
 function injectStyle() {

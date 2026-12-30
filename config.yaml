@@ -8,7 +8,7 @@ description: >-
   按关键词搜索文章，并可抓取文章原文正文并转为 Markdown。
   提供插件内 CLI 脚本（plugin/hn_cli.py，安装时注册为全局命令 hn）与前端侧边栏视图。
   用户说「Hacker News」「HN」「harkernews」「看看 HN 热门」「HN 搜索 xxx」等时使用。
-version: 0.10.0
+version: 0.11.0
 license: MIT
 rules_load_dirs:
   - "{{plugin_dir}}/rules"
@@ -65,3 +65,8 @@ capabilities:
     description: >-
       工作区 pane 内提供：打开原文 / HN 讨论、重新抓取、复制文字、复制链接、导出图片、
       导出 PDF、AI 分析（把条目信息 + 正文与评论裁剪后交给 Agent，默认极速模式）
+  - name: "HN 翻译（纯前端）"
+    description: >-
+      侧边栏列表标题 + pane 正文 + 评论均可一键翻译为中文，可快速切换译文/原文，
+      并可切换翻译源（Google / MyMemory）。纯前端实现：浏览器直连第三方翻译 API，
+      不经过插件后端；译文按文本缓存，导出/复制跟随当前显示内容。
