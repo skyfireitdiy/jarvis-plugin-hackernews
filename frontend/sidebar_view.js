@@ -859,6 +859,14 @@ export default {
           if (out[i] && out[i].trim()) next[it.id] = out[i];
         });
         this.titleTranslations = next;
+        // 若实际用的源与用户所选不同（主源被限流，自动降级），提示一下
+        if (out.sourceUsed && out.sourceUsed !== this.translateSource) {
+          const label = (this.translateSources.find((s) => s.id === out.sourceUsed) || {}).label
+            || out.sourceUsed;
+          this.translateError = `「${this.translateSourceLabel()}」不可用，已自动改用「${label}」`;
+        } else {
+          this.translateError = "";
+        }
       } catch (e) {
         this.translateError = "标题翻译失败: " + String((e && e.message) || e);
       } finally {
@@ -866,6 +874,13 @@ export default {
         todo.forEach((it) => delete done[it.id]);
         this.titleTranslating = done;
       }
+    },
+    // 当前所选翻译源的显示名（用于降级提示文案）
+    translateSourceLabel() {
+      const s = (this.translateSources || []).find(
+        (x) => x.id === this.translateSource,
+      );
+      return (s && s.label) || this.translateSource || "";
     },
     // 列表里某条标题的「显示文本」：翻译开启且有译文时用译文，否则原文。
     displayTitle(it) {

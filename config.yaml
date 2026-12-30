@@ -8,7 +8,7 @@ description: >-
   按关键词搜索文章，并可抓取文章原文正文并转为 Markdown。
   提供插件内 CLI 脚本（plugin/hn_cli.py，安装时注册为全局命令 hn）与前端侧边栏视图。
   用户说「Hacker News」「HN」「harkernews」「看看 HN 热门」「HN 搜索 xxx」等时使用。
-version: 0.11.0
+version: 0.12.0
 license: MIT
 rules_load_dirs:
   - "{{plugin_dir}}/rules"

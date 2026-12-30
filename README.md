@@ -75,9 +75,16 @@ cd ~/.jarvis/plugins/hackernews && uv tool install -e . --force
 - 批量：多条文本用分隔符拼成一次请求，再拆回；超长文本按 `maxChars` 自动切块后拼回；
 - 缓存：按 `翻译源 + 目标语言 + 原文` 缓存译文（上限 2000 条），重复查看不再请求；
 - 导出/复制跟随当前显示内容（开译文则导出译文）；
-- 翻译源：
-  - `google`（默认）：`translate.googleapis.com` gtx 端点，单次上限 4000 字符，无配额；
-  - `mymemory`：`api.mymemory.translated.net`，单次上限约 450 字符，有每日配额，超限会提示切换源；
+- 翻译源（可在下拉里选，也可自动降级）：
+  - `google`（默认）：`translate.googleapis.com` gtx 端点，单次上限 4000 字符；
+  - `google_clients5`：同域另一个端点（Edge 浏览器翻译用的），配额通道与 gtx 独立；
+  - `simplytranslate_iciba`：`simplytranslate.org` 的 iciba 引擎，无配额，单次 1800 字符；
+  - `mymemory`：`api.mymemory.translated.net`，单次 250 字符，有每日配额；
+- **自动降级**：主源被限流时（Google 会 302 跳 `google.com/sorry` 验证页，或直接 429/403）
+  按 `google_clients5 → google → simplytranslate_iciba → mymemory` 顺序自动换源重试，
+  工具条会提示「「Google 翻译」不可用，已自动改用「…」」；全部不可用才报错并回退原文；
+- 译文异常检测：MyMemory 长文本会「成功但返回被截断的译文」（status 仍 200），
+  已按长度比识别为失败并换源，避免残缺译文写进缓存；
 - 偏好（开关 / 翻译源 / 目标语言）存 localStorage：`jarvis_hn_translate_enabled` /
   `jarvis_hn_translate_source` / `jarvis_hn_translate_lang`；
 - 失败时回退显示原文并在工具条提示错误，不影响正常浏览。

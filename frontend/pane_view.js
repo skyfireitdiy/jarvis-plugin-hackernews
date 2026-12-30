@@ -1128,6 +1128,18 @@ const paneComponent = {
       if (this.tab === "comments") await this.translateComments();
       else await this.translateArticle();
     },
+    // 若实际使用的翻译源与用户所选不同（主源被限流，自动降级），给出提示。
+    _noteSourceFallback(out) {
+      const used = out && out.sourceUsed;
+      if (!used || used === this.translateSource) {
+        this.translateError = "";
+        return;
+      }
+      const find = (id) =>
+        ((this.translateSources || []).find((s) => s.id === id) || {}).label || id;
+      this.translateError =
+        `「${find(this.translateSource)}」不可用，已自动改用「${find(used)}」`;
+    },
     // 翻译正文（整篇 Markdown）：译文按 Markdown 渲染，保持结构。
     async translateArticle() {
       const content = String((this.state && this.state.content) || "");
@@ -1145,6 +1157,7 @@ const paneComponent = {
         if (out[0] && out[0].trim()) {
           this.translatedContent = out[0];
         }
+        this._noteSourceFallback(out);
       } catch (e) {
         this.translateError = "正文翻译失败: " + String((e && e.message) || e);
       } finally {
@@ -1190,6 +1203,7 @@ const paneComponent = {
           if (out[i] && out[i].trim()) next[c.id] = out[i];
         });
         this.commentTranslations = next;
+        this._noteSourceFallback(out);
       } catch (e) {
         this.translateError = "评论翻译失败: " + String((e && e.message) || e);
       } finally {
